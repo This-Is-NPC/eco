@@ -1069,7 +1069,7 @@
   "providers.add": "ADICIONAR PROVEDOR",
   "providers.new": "novo provedor",
   "providers.no_secret": "nenhum",
-  "providers.url_placeholder": "https://… ou wss://…",
+  "providers.url_placeholder": "https://…, wss://… ou local",
   "providers.secret_note": "Escolha um segredo da aba Segredos, ou nenhum para um servidor que não pede chave.",
   "providers.delete_in_use": "Usado pelos modelos {names}; mude-os antes.",
   "providers.remove_title": "Apagar provedor",
@@ -1086,5 +1086,7 @@
   "settings.error_secret_source": "dê exatamente uma referência: uma variável, uma conta do omapass ou uma credencial",
   "settings.error_credential_name": "o nome de uma credencial não tem espaços, como deepgram",
   "settings.error_secret_unknown": "escolha um segredo da aba Segredos, ou nenhum",
+  "settings.error_local_secret": "o provedor local não precisa de segredo",
+  "settings.error_local_model": "um provedor local só transcreve",
   "settings.error_provider_pick": "escolha um provedor da aba Provedores"
 }

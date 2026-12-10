@@ -6,13 +6,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
 use crate::adapters::desktop_hyprland::Hyprland;
 #[cfg(windows)]
 use crate::adapters::desktop_windows::{OldLoginScript, ToastName};
-use crate::adapters::http;
+use crate::adapters::{digest, http};
 use crate::config;
 use crate::paths;
 use crate::ports::DesktopIntegration;
@@ -51,16 +50,10 @@ const MODELS: [Model; 3] = [
     },
 ];
 
-fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 /// Download each model unless the package ships it or the one in place already
-/// has the pinned checksum; with `cleanup`, the on-device cleanup bundle too.
-pub async fn run(cleanup: bool) -> Result<Vec<String>> {
+/// has the pinned checksum; with `cleanup`, the on-device cleanup bundle too,
+/// and with `local_stt`, the on-device Whisper bundle.
+pub async fn run(cleanup: bool, local_stt: bool) -> Result<Vec<String>> {
     let client = http::client(None)?;
     let mut done = Vec::new();
     for model in &MODELS {
@@ -74,6 +67,14 @@ pub async fn run(cleanup: bool) -> Result<Vec<String>> {
             crate::adapters::cleanup_tract::install(&client, &dir)
                 .await
                 .map_err(|failure| anyhow::anyhow!(failure.0))?,
+        );
+    }
+    if local_stt {
+        let dir = crate::adapters::stt_local::model_dir();
+        done.push(
+            crate::adapters::stt_local::install(&client, &dir)
+                .await
+                .map_err(|failure| anyhow::anyhow!(failure.why))?,
         );
     }
     Ok(done)
@@ -106,7 +107,7 @@ async fn fetch(
     url: &str,
     target: &Path,
 ) -> Result<String> {
-    if fs::read(target).is_ok_and(|bytes| digest(&bytes) == sha256) {
+    if fs::read(target).is_ok_and(|bytes| digest::matches(&bytes, sha256)) {
         return Ok(format!("{} is up to date", target.display()));
     }
     let bytes = client
@@ -116,7 +117,7 @@ async fn fetch(
         .error_for_status()?
         .bytes()
         .await?;
-    let found = digest(&bytes);
+    let found = digest::hex(&bytes);
     if found != sha256 {
         bail!("{name} checksum mismatch: {found}");
     }
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn digests_are_lowercase_hex() {
         assert_eq!(
-            digest(b""),
+            digest::hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }

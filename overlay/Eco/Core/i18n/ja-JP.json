@@ -1069,7 +1069,7 @@
   "providers.add": "プロバイダーを追加",
   "providers.new": "新しいプロバイダー",
   "providers.no_secret": "なし",
-  "providers.url_placeholder": "https://… または wss://…",
+  "providers.url_placeholder": "https://…、wss://…、または local",
   "providers.secret_note": "シークレットタブから選びます。キーを求めないサーバーなら、なしにします。",
   "providers.delete_in_use": "モデル {names} が使っています。先にそちらを変更してください。",
   "providers.remove_title": "プロバイダーを削除",
@@ -1086,5 +1086,7 @@
   "settings.error_secret_source": "参照は、変数、omapass のアカウント、資格情報のうちちょうど 1 つを指定してください",
   "settings.error_credential_name": "資格情報の名前に空白は使えません（例：deepgram）",
   "settings.error_secret_unknown": "シークレットタブから選ぶか、なしにしてください",
+  "settings.error_local_secret": "ローカルプロバイダーにはシークレットは不要です",
+  "settings.error_local_model": "ローカルプロバイダーは文字起こしにのみ使えます",
   "settings.error_provider_pick": "プロバイダータブからプロバイダーを選んでください"
 }

@@ -494,12 +494,7 @@ fn a_bundle_that_is_missing_or_wrong_is_refused() {
 
 // ---- The bundle ----------------------------------------------------------
 
-fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+use crate::adapters::digest::hex;
 
 fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     use std::io::Write;
@@ -705,7 +700,7 @@ fn the_bundle_lives_in_the_data_directorys_models() {
 fn the_real_archive_unpacks_to_the_pinned_files() {
     let path = std::env::var("ECO_CLEANUP_ARCHIVE").expect("set ECO_CLEANUP_ARCHIVE to the zip");
     let bytes = std::fs::read(path).unwrap();
-    assert!(matches_digest(&bytes, BUNDLE_SHA256));
+    assert!(digest::matches(&bytes, BUNDLE_SHA256));
     let files = unpack(&bytes, &BUNDLE_FILES).unwrap();
     assert_eq!(
         files

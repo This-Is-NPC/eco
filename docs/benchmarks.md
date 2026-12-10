@@ -1179,3 +1179,41 @@ stitching, the runtime validation, the download and the whole decoder are
 tested. In `src/session.rs`, the arm that builds a local cleaner from a present
 bundle is the same kind of line; the missing-model arm is tested and reports
 `cleanup.unavailable`.
+
+## On-device transcription (2026-12-10)
+
+`whisper-base` (`openai/whisper-base`, 74M parameters, MIT code with
+Apache-2.0 weights) runs in the daemon through candle 0.11.1, on the CPU,
+with no C or C++ build dependency. Its bundle is `model.safetensors`
+(290,403,936 bytes, SHA-256
+`07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b`),
+`config.json` (1,983 bytes) and `tokenizer.json` (2,480,466 bytes); `eco
+setup` downloads it only when a local transcription model is registered.
+
+Measured on the Omarchy laptop (AMD Ryzen AI 5 340, 12 threads, release
+build) by the spike that proved the architecture, before the adapter landed:
+
+| Measure | Value |
+|---|---|
+| Load | 242–335 ms |
+| Peak RSS | 575.8 MiB |
+| Steady RSS | 358.7 MiB |
+| EN 10 s (AMI ES2004a) | 2.26–3.0 s (RTF 0.23–0.30) |
+| EN 5 s | 1.44–2.52 s |
+| PT-BR 10 s | 2.49 s (RTF 0.249) |
+| JA 10 s | 2.90 s (RTF 0.289) |
+
+A 10 s clip takes 2.3 to 3 s in any of the three languages: about RTF 0.25,
+four times faster than real time on the CPU. The 0.3 s at the start is
+loading the weights, once per model and language.
+
+Coverage of `src/adapters/stt_local.rs` was not measured with `mise run
+coverage` here: the real weights are not in the repository. The lines only
+they reach are the successful load (`Whisper::load`), the encoder and
+decoder of `Inner::window` and `CandleEngine::logits`, the `install` wrapper
+with its pinned URLs, and the defensive arms a pinned, well-formed bundle
+never takes (a tokenizer without a language token or `<|startoftranscript|>`,
+a decoder that says no token at all). The mel spectrogram, the language and
+prompt mapping, the decoder's safeguards, the bundle download with each
+failure, and the config rules are tested with fakes; the real model runs in
+the ignored `the_real_bundle_hears_a_tone_without_looping` test.

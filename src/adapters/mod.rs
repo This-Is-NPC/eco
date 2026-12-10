@@ -25,6 +25,7 @@ pub mod desktop_hyprland;
 pub mod desktop_windows;
 pub mod devices;
 pub mod diarizer_process;
+pub mod digest;
 #[cfg(target_os = "linux")]
 pub mod echo_cancel;
 #[cfg(all(test, unix))]
@@ -69,6 +70,7 @@ pub mod shortcuts_windows;
 pub mod speaker_tract;
 pub mod stt_deepgram;
 pub mod stt_elevenlabs;
+pub mod stt_local;
 pub mod stt_openai;
 pub mod terminal;
 #[cfg(target_os = "macos")]

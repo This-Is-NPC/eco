@@ -75,6 +75,20 @@ TestCase {
     compare(paths(d), ["providers.2.secret", "providers.3.base_url", "models.0.provider"])
   }
 
+  // The on-device transcriber reaches no service: its provider carries no
+  // secret, and it serves transcription models only.
+  function test_a_local_provider_needs_no_secret_and_only_transcribes() {
+    const d = draft([{ name: "w", type: "transcription", provider: "on-device", model: "whisper-base" }], "", "")
+    d.secrets.push({ name: "k", env: "KEY" })
+    d.providers.push({ name: "on-device", base_url: "local/" })
+    compare(paths(d), [])
+    d.providers[2].secret = "k"
+    compare(paths(d), ["providers.2.secret"])
+    d.providers[2].secret = undefined
+    d.models[0].type = "chat"
+    compare(paths(d), ["models.0.provider"])
+  }
+
   function test_a_secret_has_exactly_one_reference() {
     const d = draft([], "", "")
     d.secrets = [{ name: "a", env: "KEY" }, { name: "b", env: "" }, { name: "c", env: "K", omapass: "x" }, { name: "d", credential: "a b" },

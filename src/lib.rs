@@ -861,10 +861,16 @@ fn window_request(words: &str) -> Option<cli::Window> {
 /// desktop config it cannot write is a warning and exit status 1 after the
 /// rest ran.
 async fn set_up(harnesses: Vec<String>) -> Result<()> {
-    // The on-device cleanup model is downloaded only when the config asks for it.
-    let cleanup = config::load(&paths::config_file())
-        .is_ok_and(|config| config.stt.cleanup.mode == config::CleanupMode::Local);
-    for done in setup::run(cleanup).await? {
+    // The on-device cleanup and transcription models are downloaded only when
+    // the config asks for them.
+    let config = config::load(&paths::config_file()).ok();
+    let cleanup = config
+        .as_ref()
+        .is_some_and(|config| config.stt.cleanup.mode == config::CleanupMode::Local);
+    let local_stt = config
+        .as_ref()
+        .is_some_and(crate::adapters::stt_local::configured);
+    for done in setup::run(cleanup, local_stt).await? {
         println!("eco: {done}");
     }
     let mut tied = true;

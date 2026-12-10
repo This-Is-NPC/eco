@@ -749,7 +749,8 @@ the Credential Manager. Here the picker is open, nothing picked from it:
 
 **Providers** — the services models are served by: a name, a base URL and the
 secret its requests carry, picked from the Secrets section, or none for a
-server on your network.
+server on your network. A base URL of `local` is the on-device transcriber
+instead: it reaches no service, so it takes no secret.
 
 ![Settings, 03 PROVIDERS: the bar with ADD PROVIDER, VIEW, EDIT and a dimmed DELETE; a table NAME · BASE URL · SECRET · USED BY with 192.0.2.10 (none, whisper-lan), deepgram, openrouter (picked; gemini-flash, claude-haiku).](img/44-settings-providers.png)
 
@@ -760,8 +761,9 @@ any other. A provider a model uses is not deleted.
 ![The provider openrouter, read: the bar with BACK, EDIT and a dimmed DELETE; ABOUT with BASE URL https://openrouter.ai/api/v1 and SECRET OPENROUTER_API_KEY · resolves, a key is read; RELATED with SECRETS › OPENROUTER_API_KEY and MODELS › gemini-flash, claude-haiku.](img/45-settings-provider.png)
 
 Edited, a provider has its name, which the models that use it follow, its base
-URL (an OpenAI-compatible endpoint, or for transcription a streaming `wss://`
-one) and its secret, a chip per secret and one for none.
+URL (an OpenAI-compatible endpoint, for transcription a streaming `wss://`
+one, or `local` for the on-device transcriber) and its secret, a chip per
+secret and one for none.
 
 **Models** — every model, registered once, and the defaults. A model is a
 name, a type, a provider picked from the Providers section and the id that

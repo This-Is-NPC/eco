@@ -89,7 +89,8 @@ Then, in the window:
    `ELEVEN_LABS_API_KEY`, `GROQ_API_KEY`, or one of yours named `ECO_<NAME>`,
    kept in `~/.config/uwsm/env` — or your omapass keyring; **PICK A KEY**
    lists the names); a provider is an address and the secret its requests
-   carry; a model is registered once on a provider, chat or transcription.
+   carry, or `local` for the transcriber on this machine; a model is
+   registered once on a provider, chat or transcription.
    eco adds entries for OpenRouter, Deepgram, ElevenLabs and Groq when it first runs,
    which you edit or delete like your own, so with only a key set a session already transcribes and answers. In Models, pick
    one and press **DEFAULT FOR TRANSCRIPTION** or **DEFAULT FOR CHAT**; **TEST**

@@ -30,6 +30,7 @@ use crate::adapters::releases_github::GitHub;
 use crate::adapters::session_files::{NoSessionFiles, SessionFiles};
 use crate::adapters::stt_deepgram::{self, DeepgramBilling, DeepgramTranscriber};
 use crate::adapters::stt_elevenlabs::{self, ElevenLabsTranscriber};
+use crate::adapters::stt_local::{self, LocalWhisper};
 use crate::adapters::stt_openai::OpenAITranscriber;
 use crate::adapters::terminal::{Terminal, terminal};
 use crate::adapters::vad_silero::{SileroModel, SileroVad};
@@ -423,12 +424,19 @@ async fn model_key(model: &Resolved) -> Result<Option<String>, Unbuilt> {
 impl Stt {
     /// The transcriber for live audio, or for a `file` — Deepgram streams only
     /// as fast as the audio plays, so a file goes to it segment by segment.
+    /// `local_model` is where the on-device bundle lives.
     async fn build(
         stt: &Resolved,
         language: &str,
         file: bool,
         vocabulary: &[String],
+        local_model: &Path,
     ) -> Result<Self, Unbuilt> {
+        if stt_local::is_local(&stt.base_url) {
+            let local = LocalWhisper::load(local_model, &stt.model, language, vocabulary)
+                .map_err(|error| Unbuilt::from(error.why))?;
+            return Ok(Self::Segments(Box::new(local)));
+        }
         let key = model_key(stt).await?;
         let base = stt.base_url.trim_end_matches('/');
         if !(base.starts_with("ws://") || base.starts_with("wss://")) {
@@ -493,11 +501,13 @@ impl Built {
 type Models = Arc<HashMap<String, Resolved>>;
 
 /// What a transcriber is built with: the registered models and the glossary,
-/// with the people's names, that biases them.
+/// with the people's names, that biases them, and where the on-device model
+/// lives.
 #[derive(Clone, Default)]
 struct Building {
     models: Models,
     vocabulary: Arc<Vec<String>>,
+    local_model: PathBuf,
 }
 
 /// What a session that needs a model is told while the config names none.
@@ -527,13 +537,14 @@ async fn build(
     models: &Models,
     listening: &Listening,
     vocabulary: &[String],
+    local_model: &Path,
 ) -> Result<Stt, Unbuilt> {
     let name = &listening.model;
     if name.is_empty() {
         return Err(NO_TRANSCRIPTION_MODEL.into());
     }
     let stt = match models.get(name) {
-        Some(model) => Stt::build(model, &listening.language, false, vocabulary).await,
+        Some(model) => Stt::build(model, &listening.language, false, vocabulary, local_model).await,
         None => Err("not a registered transcription model".into()),
     };
     stt.map_err(|why| Unbuilt {
@@ -558,6 +569,8 @@ struct Channels {
     built: Built,
     /// The glossary and people names every transcriber is built with.
     vocabulary: Arc<Vec<String>>,
+    /// Where the on-device transcription bundle lives.
+    local_model: PathBuf,
     assistant: Assistant,
     emit: Emit,
     vad: SileroModel,
@@ -580,10 +593,14 @@ fn transcriber(
     heard: Option<Arc<Mutex<InputVoices>>>,
 ) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        let Building { models, vocabulary } = building;
+        let Building {
+            models,
+            vocabulary,
+            local_model,
+        } = building;
         let _stopped = outages.until_stopped(&who);
         let built = cell.get_or_init(|| async {
-            let built = build(&models, &from, &vocabulary).await;
+            let built = build(&models, &from, &vocabulary, &local_model).await;
             if let Err(why) = &built {
                 emit(why.stt_unavailable(&from.model));
             }
@@ -705,6 +722,7 @@ impl Channels {
                 models,
                 built,
                 vocabulary,
+                local_model,
                 assistant,
                 emit,
                 vad,
@@ -828,6 +846,7 @@ impl Channels {
                         Building {
                             models: Arc::clone(models),
                             vocabulary: Arc::clone(vocabulary),
+                            local_model: local_model.clone(),
                         },
                         built.cell(listen),
                     );
@@ -1027,6 +1046,8 @@ struct Rig {
     outages: Outages,
     /// Where the on-device cleanup bundle lives.
     cleanup_model: PathBuf,
+    /// Where the on-device transcription bundle lives.
+    local_model: PathBuf,
 }
 
 /// Capture, transcribe and serve actions with one configuration until dropped.
@@ -1043,6 +1064,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         diarizer,
         outages,
         cleanup_model,
+        local_model,
     } = rig;
     let devices = if replay.is_some() {
         Vec::new()
@@ -1089,7 +1111,8 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
             language: config.stt.language.clone(),
         };
         let cell = built.cell(&listening);
-        let ready = cell.get_or_init(|| build(&transcription_models, &listening, &vocabulary));
+        let ready = cell
+            .get_or_init(|| build(&transcription_models, &listening, &vocabulary, &local_model));
         if let Err(why) = ready.await {
             problems.push(why.stt_unavailable(name));
         }
@@ -1337,6 +1360,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         models: transcription_models,
         built,
         vocabulary,
+        local_model,
         assistant: assistant.clone(),
         emit: Arc::clone(&emit),
         vad,
@@ -2258,17 +2282,18 @@ impl Session {
             started_at: request.get("started_at").and_then(Value::as_f64),
             replacements: config.stt.replacement_rules(),
         };
-        let (vad, log, people, emit, outages) = (
+        let (vad, log, people, emit, outages, local_model) = (
             self.rig.vad.clone(),
             Arc::clone(&self.log),
             Arc::clone(&self.people),
             Arc::clone(&self.emit),
             self.rig.outages.clone(),
+            self.rig.local_model.clone(),
         );
         let assistant = self.assistant.clone();
         let terms = keyterms(config, &assistant);
         self.importing = Some(tokio::spawn(async move {
-            match Stt::build(&stt_config, &request.language, true, &terms).await {
+            match Stt::build(&stt_config, &request.language, true, &terms, &local_model).await {
                 Ok(stt) => {
                     let stt = stt.transcriber();
                     import::run(request, stt, &outages, vad, log, people, emit).await;
@@ -2632,8 +2657,10 @@ impl Session {
             ("model.test", Some(payload)) => {
                 let payload = payload.to_string();
                 let composed = automatic::filled(&self.current);
-                self.background
-                    .spawn(async move { emit(model_test::run(&payload, &composed).await) });
+                let local_model = self.rig.local_model.clone();
+                self.background.spawn(async move {
+                    emit(model_test::run(&payload, &composed, &local_model).await)
+                });
             }
             ("secrets", None) => {
                 let composed = automatic::filled(&self.current);
@@ -2803,6 +2830,9 @@ async fn models(payload: &str, config: &Config) -> Value {
             return Err("missing target".into());
         }
         let base_url = provider.base_url.as_str();
+        if stt_local::is_local(base_url) {
+            return Ok(stt_local::MODELS.map(String::from).to_vec());
+        }
         if base_url.contains("elevenlabs.io") {
             return Ok(stt_elevenlabs::MODELS.map(String::from).to_vec());
         }
@@ -2977,6 +3007,7 @@ pub async fn run(
             diarizer,
             outages,
             cleanup_model: crate::adapters::cleanup_tract::model_dir(),
+            local_model: stt_local::model_dir(),
         },
         assistant,
         emit,
@@ -4303,6 +4334,7 @@ esac"#;
                 diarizer,
                 outages: Outages::default(),
                 cleanup_model: dir.path().join("cleanup-v3"),
+                local_model: dir.path().join("whisper-base"),
             },
             assistant,
             emit,
@@ -5948,6 +5980,31 @@ esac"#;
     }
 
     #[tokio::test]
+    async fn a_local_model_is_built_offline_and_lists_its_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::from_value(json!({
+            "providers": [{"name": "on-device", "base_url": "local"}],
+            "models": [{"name": "small", "type": "transcription", "provider": "on-device", "model": "whisper-base"}],
+        }))
+        .unwrap();
+        let model = config.resolved().remove(0);
+        // No bundle: a clean error that says how to get it, no network.
+        let missing = Stt::build(&model, "pt", false, &[], dir.path())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            missing.detail.contains("run `eco setup`"),
+            "{}",
+            missing.detail
+        );
+        // The provider lists the models eco has here, without asking anything.
+        let request = json!({"target": "stt", "provider": "on-device"});
+        let answer = models(&request.to_string(), &config).await;
+        assert_eq!(answer["models"], json!(stt_local::MODELS));
+    }
+
+    #[tokio::test]
     async fn every_kind_of_transcription_model_is_built_for_live_audio_or_a_file() {
         let model = resolved_at;
         let built = |stt: Result<Stt, Unbuilt>| match stt {
@@ -5982,7 +6039,7 @@ esac"#;
         ];
         for (stt, file, expected) in cases {
             assert_eq!(
-                built(Stt::build(&stt, "pt", file, &[]).await),
+                built(Stt::build(&stt, "pt", file, &[], Path::new("no-local-model")).await),
                 expected,
                 "{}",
                 stt.base_url
@@ -6036,7 +6093,9 @@ esac"#;
         let terms = keyterms(&config, &assistant);
         assert_eq!(terms, ["Kubernetes", "ana"]);
         let model = config.resolve(config.model("w").unwrap()).unwrap();
-        let stt = Stt::build(&model, "pt", false, &terms).await.unwrap();
+        let stt = Stt::build(&model, "pt", false, &terms, Path::new("no-local-model"))
+            .await
+            .unwrap();
         let Stt::Stream(stt) = stt else {
             panic!("Deepgram streams live audio")
         };
@@ -6200,7 +6259,14 @@ esac"#;
         let config = automatic::filled(&d.session.current);
         let resolve = |name| config.resolve(config.model(name).unwrap()).unwrap();
         assert!(matches!(
-            Stt::build(&resolve("nova-3"), "pt", false, &[]).await,
+            Stt::build(
+                &resolve("nova-3"),
+                "pt",
+                false,
+                &[],
+                Path::new("no-local-model")
+            )
+            .await,
             Ok(Stt::Stream(_))
         ));
         assert!(chat_model(&resolve("gpt-6-luna")).await.is_ok());
@@ -6995,7 +7061,10 @@ esac"#;
         }))
         .unwrap();
         let model = config.resolved().remove(0);
-        let missing = Stt::build(&model, "pt", false, &[]).await.err().unwrap();
+        let missing = Stt::build(&model, "pt", false, &[], Path::new("no-local-model"))
+            .await
+            .err()
+            .unwrap();
         assert_eq!(missing.credential.as_deref(), Some(name.as_str()));
         let target = format!("eco:{name}");
         let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
@@ -7004,7 +7073,7 @@ esac"#;
             .unwrap();
         entry.set_password("sk-build").unwrap();
         let key = api_key(model.key()).await;
-        let built = Stt::build(&model, "pt", false, &[]).await;
+        let built = Stt::build(&model, "pt", false, &[], Path::new("no-local-model")).await;
         entry.delete_credential().unwrap();
         assert_eq!(key, Ok(Some("sk-build".into())));
         assert!(matches!(built, Ok(Stt::Segments(_))));
@@ -7039,6 +7108,7 @@ esac"#;
             models: Arc::default(),
             built: Built::default(),
             vocabulary: Arc::default(),
+            local_model: PathBuf::new(),
             assistant: assistant(&emit, dir.path()),
             emit,
             vad: vad(),
@@ -7125,6 +7195,7 @@ esac"#;
             models: Arc::default(),
             built,
             vocabulary: Arc::default(),
+            local_model: PathBuf::new(),
             assistant: assistant(&emit, dir.path()),
             emit,
             vad: vad(),

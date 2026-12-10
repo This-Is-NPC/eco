@@ -1069,7 +1069,7 @@
   "providers.add": "ADD PROVIDER",
   "providers.new": "new provider",
   "providers.no_secret": "none",
-  "providers.url_placeholder": "https://… or wss://…",
+  "providers.url_placeholder": "https://…, wss://… or local",
   "providers.secret_note": "Pick a secret from the Secrets tab, or none for a server that asks for no key.",
   "providers.delete_in_use": "Used by the models {names}; change them first.",
   "providers.remove_title": "Delete provider",
@@ -1086,5 +1086,7 @@
   "settings.error_secret_source": "give exactly one reference: a variable, an omapass account or a credential",
   "settings.error_credential_name": "a credential name has no spaces, like deepgram",
   "settings.error_secret_unknown": "pick a secret from the Secrets tab, or none",
+  "settings.error_local_secret": "the local provider needs no secret",
+  "settings.error_local_model": "a local provider transcribes only",
   "settings.error_provider_pick": "pick a provider from the Providers tab"
 }

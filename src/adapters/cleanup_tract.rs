@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tract_onnx::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::adapters::digest;
 use crate::domain::cleanup_crf::{
     ACTION_STATES, Atoms, CASE_CLASSES, CleanupRuntime, Crf, Decode, HeadLogits, PUNCT_CLASSES,
     PUNCT_DIM, PairReadout,
@@ -847,14 +847,8 @@ pub fn model_dir() -> PathBuf {
 /// Whether every file of the bundle is there already, with its checksum.
 fn present(dir: &Path, files: &[(&str, &str)]) -> bool {
     files.iter().all(|(name, sha256)| {
-        std::fs::read(dir.join(name)).is_ok_and(|bytes| matches_digest(&bytes, sha256))
+        std::fs::read(dir.join(name)).is_ok_and(|bytes| digest::matches(&bytes, sha256))
     })
-}
-
-/// Whether `bytes` have the SHA-256 `digest` names.
-fn matches_digest(bytes: &[u8], digest: &str) -> bool {
-    crate::installer::checksum(digest)
-        .is_some_and(|expected| Sha256::digest(bytes).as_slice() == expected)
 }
 
 /// Download, check and unpack the bundle into `dir` unless it is there
@@ -883,7 +877,7 @@ async fn install_from(
         .bytes()
         .await
         .map_err(|error| failed(format!("the cleanup model download failed: {error}")))?;
-    if !matches_digest(&bytes, sha256) {
+    if !digest::matches(&bytes, sha256) {
         return Err(failed(
             "the cleanup model archive does not match its checksum",
         ));
@@ -918,7 +912,7 @@ fn unpack(archive: &[u8], files: &[(&str, &str)]) -> Result<Vec<(String, Vec<u8>
             .take(MAX_FILE_BYTES)
             .read_to_end(&mut bytes)
             .map_err(|error| failed(format!("the cleanup model archive's {entry}: {error}")))?;
-        if !matches_digest(&bytes, sha256) {
+        if !digest::matches(&bytes, sha256) {
             return Err(failed(format!(
                 "the cleanup model archive's {name} does not match its checksum"
             )));

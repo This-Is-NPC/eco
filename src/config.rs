@@ -266,8 +266,8 @@ impl Default for SttConfig {
 pub enum ModelType {
     /// Answers: the assistant, the reviewer, actions.
     Chat,
-    /// Turns speech into lines: an OpenAI-compatible endpoint, or a streaming one
-    /// by its wss:// URL.
+    /// Turns speech into lines: an OpenAI-compatible endpoint, a streaming one
+    /// by its wss:// URL, or the on-device transcriber at `local`.
     Transcription,
 }
 
@@ -304,6 +304,8 @@ impl SecretConfig {
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub name: String,
+    /// An `http(s)://` or `ws(s)://` address, or `local` for the on-device
+    /// transcriber.
     pub base_url: String,
     /// The name of its secret; a server on the LAN has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -889,6 +891,30 @@ impl Config {
             .any(|m| m.model.trim().is_empty() || !providers.contains(&&m.provider))
         {
             return fail("a model needs a registered provider and the provider's model id");
+        }
+        // A local provider reaches no service: it runs the on-device model, so
+        // it needs no key and serves only the models eco has here.
+        let local = crate::adapters::stt_local::is_local;
+        if self
+            .providers
+            .iter()
+            .any(|p| local(&p.base_url) && p.secret.is_some())
+        {
+            return fail("a local provider needs no secret");
+        }
+        for model in &self.models {
+            let Some((provider, _)) = self.provider(&model.provider) else {
+                continue;
+            };
+            if !local(&provider.base_url) {
+                continue;
+            }
+            if model.kind != ModelType::Transcription {
+                return fail("a local provider serves only transcription models");
+            }
+            if !crate::adapters::stt_local::MODELS.contains(&model.model.as_str()) {
+                return fail("a local transcription model is whisper-base");
+            }
         }
         if self.models.iter().any(|m| {
             m.kind == ModelType::Transcription && (!m.extra.is_empty() || m.reasoning.is_some())
@@ -2446,6 +2472,39 @@ mod tests {
         assert!(error_of(value).contains("model id"));
         assert_eq!(Key::of(Some("X"), Some(" "), None), Key::Env("X"));
         assert_eq!(Key::of(None, None, Some(" ")), Key::None);
+    }
+
+    #[test]
+    fn a_local_provider_needs_no_secret_and_serves_only_whisper_base() {
+        let local = |models: Value| {
+            json!({
+                "providers": [{"name": "on-device", "base_url": "local"}],
+                "models": models,
+            })
+        };
+        let small = json!([
+            {"name": "small", "type": "transcription", "provider": "on-device", "model": "whisper-base"},
+        ]);
+        let config = Config::from_value(local(small.clone())).unwrap();
+        let resolved = config.resolved();
+        assert_eq!(resolved[0].base_url, "local");
+        assert_eq!(resolved[0].key(), Key::None);
+        assert_eq!(Config::from_value(config.to_value()).unwrap(), config);
+        // With a secret, it is refused: nothing is reached to carry one.
+        let mut value = local(small.clone());
+        value["secrets"] = json!([{"name": "key", "env": "ECO_TEST_LOCAL_KEY"}]);
+        value["providers"][0]["secret"] = json!("key");
+        assert!(error_of(value).contains("needs no secret"));
+        // It serves transcription only.
+        let chat = json!([{"name": "m", "type": "chat", "provider": "on-device", "model": "whisper-base"}]);
+        assert!(error_of(local(chat)).contains("only transcription models"));
+        // And only the model eco has here.
+        let other = json!([{"name": "w", "type": "transcription", "provider": "on-device", "model": "whisper-large-v3"}]);
+        assert!(error_of(local(other)).contains("whisper-base"));
+        // Another provider keeps every old rule.
+        let mut remote = local(small);
+        remote["providers"][0]["base_url"] = json!(" ");
+        assert!(error_of(remote).contains("needs a base URL"));
     }
 
     #[test]

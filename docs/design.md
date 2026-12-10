@@ -179,7 +179,7 @@ composition happens in `src/session.rs` from `config.toml`. The crate forbids
 |---|---|---|
 | `AudioSource` | `pw-record` (any input, or what any sink plays), **WAV file** | The file adapter replays recorded meetings (`--replay <file.wav>`) to tune prompt and trigger and for automated tests. |
 | `AudioDevices` | PipeWire (`pw-dump`, `pw-record`, echo cancellation through `pw-cli`); on Windows and macOS WASAPI or Core Audio through `cpal`, without echo cancellation | A platform seam (§15): it lists the devices, builds an `AudioSource` for one, and runs echo cancellation on a microphone. Tests compose inputs with a fake. |
-| `STT` | Deepgram (streaming), ElevenLabs Scribe (streaming), OpenAI-compatible transcription (`/v1/audio/transcriptions`: LAN whisper.cpp server, Groq, OpenAI) | There is no common real-time STT standard: each protocol needs its own adapter. |
+| `STT` | Deepgram (streaming), ElevenLabs Scribe (streaming), OpenAI-compatible transcription (`/v1/audio/transcriptions`: LAN whisper.cpp server, Groq, OpenAI), Whisper on this device (`local`, candle) | There is no common real-time STT standard: each protocol needs its own adapter. |
 | `LLM` | a single OpenAI-compatible adapter | Covers OpenRouter, OpenAI, Groq, Ollama, llama.cpp — switching = `base_url` + key + model. |
 | `TranscriptCleaner` | the LLM cleaner, a chat model through the LLM adapter | A kept line is cleaned after it is shown; a test replaces the cleaner with a fake to pin the vetoes, the deadline and failing open without a provider. |
 | `EventSink` | Unix socket (overlay), text on stdout | stdout is written only when it is a terminal (`mise run start`); under the user service it is the journal, which never gets transcript, note or answer text. |
@@ -377,6 +377,7 @@ eco/
 | **ElevenLabs Scribe v2 Realtime (streaming)** | Phrases ~1.1 s after speech ends (AMI); files streamed | Paid, audio leaves the machine, own WebSocket protocol |
 | **whisper.cpp + Vulkan on the LAN server** — development | Free, private, fast on the RX 9060 XT | Per segment (no real streaming); only at home |
 | **Groq/OpenAI (`/v1/audio/transcriptions`)** | Cheap, fast, same format as the LAN server | Per segment (no streaming) |
+| **whisper-base on this device (candle)** | Free, private, offline, no service to run | CPU only; per segment (no streaming); 30 s windows |
 | **Gemini (audio straight into the LLM)** | Removes the STT | Audio input via OpenRouter unverified — not built until validated |
 
 - `faster-whisper` dropped: CTranslate2 only accelerates on CUDA (NVIDIA).
@@ -453,6 +454,25 @@ eco/
   a server that refuses it (400, e.g. `gpt-4o-transcribe`) is asked for plain
   `json` from then on, the whole segment one phrase. Imports keep a line per
   phrase; a live session joins a segment's phrases into one line.
+- **On this device:** a provider whose `base_url` is `local` runs
+  `whisper-base` in the daemon through candle, with no key and no network.
+  16 kHz mono PCM becomes the 80-bin log-mel Whisper was trained on,
+  reflect-padded and zero-padded to its 30 s window (never trimmed: a shorter
+  window makes it repeat); the encoder reads it once, and a greedy decoder
+  writes the text token by token. Each 30 s window is one phrase. The
+  language is the session's, reduced to its base code and mapped to Whisper's
+  token (`pt-BR` is `pt`), or detected from `<|startoftranscript|>` for
+  `auto`; a code Whisper does not know is heard as English. The glossary is a
+  prompt after the language tokens, left out whole when it does not fit half
+  the context. Every special token but the end, every timestamp and the
+  model's own suppressed tokens are never said; a first step that reads no
+  speech, or a tail that starts repeating, ends the text, so a silent clip
+  gives nothing instead of a loop. It runs off the async runtime, one clip at
+  a time. The bundle is read from `models/whisper-base/` (§8): a missing one
+  fails the model with a message to run `eco setup`, which downloads it only
+  when a local transcription model is registered (§9). `openai/whisper-base`
+  is MIT code with Apache-2.0 weights, 74M parameters, and hears 99
+  languages.
 - **Language:** `stt.languages` lists the codes the user works in (`pt`, `en`,
   `ja`…, plus `auto`, which leaves detection to the server per segment) and
   `stt.language` is the one new sessions start in. Each session is transcribed
@@ -941,7 +961,7 @@ below is built in `src/paths.rs` (§15).
 | `~/.local/share/eco/sessions/index.json` | the session index: what eco knows of each log without reading it again (below); deleting it costs one slower listing | the daemon |
 | `~/.local/share/eco/people/<id>.json` | a person: name, color, voiceprints (§7.4) | the daemon |
 | `~/.local/share/eco/people/voices/<session>.json` | the voices of a session's diarized speakers (§7.3) | the daemon |
-| `~/.local/share/eco/models/` | the Silero VAD, WeSpeaker CAM++, pyannote segmentation and optional cleanup-v3 (`cleanup-v3/`) models; a package that ships the first three (`share/eco/models`, §13) is read first | `eco setup` |
+| `~/.local/share/eco/models/` | the Silero VAD, WeSpeaker CAM++, pyannote segmentation, optional cleanup-v3 (`cleanup-v3/`) and optional on-device Whisper (`whisper-base/`) models; a package that ships the first three (`share/eco/models`, §13) is read first | `eco setup` |
 | `~/.local/state/eco/update.json` | the last check for a release that GitHub answered (§13): `checked_at` (Unix seconds), `latest` (the tag's version) and `notes` (the release page) | the daemon |
 | `$XDG_RUNTIME_DIR/eco.sock` | the socket (§10) | the daemon |
 | `$XDG_RUNTIME_DIR/eco.token` | the token for this run: the windows' (§9), and on Windows every client's admission (§10), `0600`, removed when the daemon exits | the daemon |
@@ -1099,11 +1119,15 @@ name = "openrouter-omapass"
 omapass = "openrouter"                      # or credential = "<name>" on Windows
 
 # A provider: an address and the secret its requests carry. A server on the
-# LAN has no secret.
+# LAN has no secret; the on-device transcriber has neither.
 [[providers]]
 name = "deepgram"
 base_url = "wss://api.deepgram.com/v1/listen" # streaming; or an OpenAI-compatible URL
 secret = "deepgram"
+
+[[providers]]
+name = "on-device"
+base_url = "local"                         # runs whisper-base here: no key, no network
 
 [[providers]]
 name = "lan"
@@ -1138,6 +1162,12 @@ type = "transcription"
 provider = "lan"
 model = "whisper-1"
 kinds = ["idea"]                            # idea sessions transcribe here
+
+[[models]]
+name = "whisper-local"
+type = "transcription"
+provider = "on-device"
+model = "whisper-base"                      # the only local model
 
 [[models]]
 name = "qwen-lan"
@@ -1213,6 +1243,12 @@ model = "grok"                              # a registered model; the assistant'
 hook = "~/bin/crm-push --board leads"       # run with ECO_SESSION and ECO_TITLE (optional)
 hook_auto = true                            # after every answer; else from its send button
 ```
+
+`local` is the one base URL that is not an address: it names the on-device
+transcriber. A local provider takes no secret, serves transcription models
+only, and each model on it is one of eco's on-device models (`whisper-base`).
+`eco setup` downloads its bundle only when such a model is registered, so a
+config without one never downloads it.
 
 A model names its provider, and a provider its secret, so the key source of
 several models is kept once. A config whose models carry `base_url` and
@@ -2425,7 +2461,9 @@ table, then closes the window. Keys show only in the shortcuts dialog
   provider uses is not deleted.
 - **Providers** (`ProvidersSection`, `ProviderView`): a row per provider — name,
   base URL, secret, and the models that use it. Edited: name (the models follow),
-  base URL and the secret, picked from Secrets or none. A provider a model uses is not deleted.
+  base URL (an `http(s)://` or `ws(s)://` address, or `local` for the on-device
+  transcriber) and the secret, picked from Secrets or none (a `local` provider
+  takes none). A provider a model uses is not deleted.
 - **Models** (`ModelsSection`): the registry and the defaults — a row per
   model, chat and transcription alike: its name, type, the provider's model
   id, DEFAULT (what it is the default for: CHAT, TRANSLATION, REVIEW,

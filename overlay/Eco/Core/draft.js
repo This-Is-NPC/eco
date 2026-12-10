@@ -390,6 +390,11 @@ function replacementProblems(rules) {
   return { missing: missing, repeated: new Set(keys).size !== keys.length }
 }
 
+// Whether a provider's base URL names the on-device transcriber.
+function local(baseUrl) {
+  return (baseUrl || "").trim().replace(/\/+$/, "") === "local"
+}
+
 // What keeps the draft `d` from saving, each on the field it concerns, in the
 // order of the settings tabs: {path, key, typed}. `path` names the field
 // ("actions.2", "models.0.model"), `key` its message; `typed` marks what is
@@ -424,11 +429,16 @@ function problems(d) {
   d.providers.forEach((provider, i) => {
     if (!provider.base_url.trim())
       add("providers." + i + ".base_url", "settings.error_base_url")
+    if (local(provider.base_url) && provider.secret)
+      add("providers." + i + ".secret", "settings.error_local_secret")
     if (provider.secret && !listed(d, "secrets").includes(provider.secret))
       add("providers." + i + ".secret", "settings.error_secret_unknown")
   })
   names(d.models.map(model => model.name), i => "models." + i + ".name", true)
   d.models.forEach((model, i) => {
+    const provider = d.providers.find(provider => provider.name === model.provider)
+    if (provider && local(provider.base_url) && model.type !== "transcription")
+      add("models." + i + ".provider", "settings.error_local_model")
     if (!listed(d, "providers").includes(model.provider))
       add("models." + i + ".provider", "settings.error_provider_pick")
     if (!model.model.trim())

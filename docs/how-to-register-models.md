@@ -236,6 +236,18 @@ The provider's base URL decides how: a `wss://` URL streams, an `http(s)://` one
 OpenAI-compatible `/v1/audio/transcriptions`. How fast each is, measured, is in
 [benchmarks](benchmarks.md).
 
+**On this device, offline.** A provider whose base URL is `local` transcribes on
+your machine, with no key and no network: add a provider with the base URL
+`local` and no secret, then a transcription model on it with the id
+`whisper-base`. `openai/whisper-base` is MIT code with Apache-2.0 weights (74M
+parameters) and hears Portuguese, English, Japanese and 96 other languages. It
+is optional: with no local model registered, `eco setup` downloads nothing for
+it and no weights are loaded. `eco setup` downloads the bundle (about 277 MiB,
+each file checked by SHA-256) to
+`~/.local/share/eco/models/whisper-base/` only once you register it; the first
+clip loads it in about 0.3 s, and 10 s of audio takes 2 to 3 s on a laptop CPU.
+Its measurements are in [benchmarks](benchmarks.md).
+
 A transcription model takes one more field, **FALLBACK PRICE PER MINUTE, USD
 (OPTIONAL)**. Leave it empty unless the provider reports no cost of its own; it
 only stands in where nothing else does. **SAVE**.
@@ -384,6 +396,16 @@ name = "deepgram"
 type = "transcription"
 provider = "deepgram"
 model = "nova-3"
+
+[[providers]]                          # the on-device transcriber: no secret
+name = "on-device"
+base_url = "local"
+
+[[models]]
+name = "whisper-local"
+type = "transcription"
+provider = "on-device"
+model = "whisper-base"                 # the only local model
 ```
 
 A config written by an older eco, whose models carry `base_url` and
@@ -452,6 +474,11 @@ once.
 
 **A wrong model id, or a base URL without `/v1`.** The answer fails with the
 provider's own error, and a hint when the base URL has no path.
+
+**The local model is not downloaded.** `eco setup` downloads the whisper-base
+bundle only when a local transcription model is registered: register it, then
+run `eco setup`. A session on it without the bundle fails with a message that
+says to run `eco setup`; it is never downloaded while a session runs.
 
 **The eco window asks to approve a model you did not add here.** Another
 program on the socket (an agent, a script) sent a config that adds a model or
