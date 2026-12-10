@@ -9,6 +9,10 @@ pub mod audio_ffmpeg;
 pub mod audio_file;
 #[cfg(target_os = "linux")]
 pub mod audio_pipewire;
+#[cfg(target_os = "linux")]
+pub mod call_detector_linux;
+#[cfg(not(target_os = "linux"))]
+pub mod call_detector_unsupported;
 pub mod control_socket;
 pub mod credentials;
 #[cfg(any(windows, target_os = "macos"))]

@@ -22,6 +22,15 @@ TestCase {
     return Draft.problems(d).map(found => found.path)
   }
 
+  // An interface switch left out of the saved config is off; one saved true is on.
+  function test_interface_switches_default_to_off() {
+    const d = draft([], "", "")
+    d.ui = { notifications: true }
+    verify(Draft.interfaceOn(d, "notifications"))
+    verify(!Draft.interfaceOn(d, "detect_calls"))
+    verify(!Draft.interfaceOn({}, "detect_calls"))
+  }
+
   function test_no_models_and_no_defaults_save() {
     compare(paths(draft([], "", "")), [])
   }

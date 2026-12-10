@@ -18,6 +18,12 @@ function chats(draft) {
   return named(draft, "chat").length > 0
 }
 
+// Whether the interface switch `key` is on in the draft `d`: a switch saved
+// off is left out of the config, so missing means off.
+function interfaceOn(d, key) {
+  return ((d.ui || {})[key] === true)
+}
+
 // The model sessions of `kind` choose for `use` — "transcription", "chat" or
 // "translation" — or "" when they keep the default.
 function serving(draft, use, kind) {

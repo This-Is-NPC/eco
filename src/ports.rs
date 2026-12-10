@@ -532,3 +532,28 @@ pub trait Notifier: Send + Sync {
     /// written to the daemon's log.
     fn notify(&self, title: &str, body: &str, urgency: Urgency);
 }
+
+/// A call going on: a meeting app or a call in a browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCall {
+    /// The service the call is in, named as it is: "Zoom", "Google Meet".
+    pub app: String,
+    /// The call's own title, from its window, cleaned of the browser's suffix.
+    pub title: Option<String>,
+}
+
+/// Why calls cannot be detected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CallDetectError {
+    /// The platform has no detector: it says so instead of finding nothing.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[error("call detection is not available on this system yet")]
+    Unsupported,
+}
+
+/// Finds the calls going on now, from the user's audio streams and windows.
+pub trait CallDetector: Send + Sync {
+    /// The calls active now, none when nothing is going on; `Unsupported` when
+    /// the platform has no detector.
+    fn active(&self) -> BoxFuture<'static, Result<Vec<DetectedCall>, CallDetectError>>;
+}

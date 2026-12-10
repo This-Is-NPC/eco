@@ -4,6 +4,7 @@
 pub mod action;
 pub mod assistant;
 pub mod billing;
+pub mod call_detect;
 pub mod channel;
 pub mod diarization;
 pub mod echo;

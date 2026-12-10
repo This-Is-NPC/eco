@@ -478,6 +478,8 @@ struct UiTable {
     tray: bool,
     #[serde(default)]
     notifications: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detect_calls: bool,
     #[serde(default)]
     appearance: AppearanceConfig,
 }
@@ -495,6 +497,7 @@ impl Default for UiTable {
             hide_from_share: false,
             tray: false,
             notifications: false,
+            detect_calls: false,
             appearance: AppearanceConfig::default(),
         }
     }
@@ -595,6 +598,9 @@ pub struct Config {
     /// The daemon tells the desktop's notifications what the windows would
     /// show while no eco window is active.
     pub notifications: bool,
+    /// The daemon looks for calls going on and prompts once per call, through
+    /// the desktop's notifications; it never starts a session by itself.
+    pub detect_calls: bool,
     pub appearance: AppearanceConfig,
     pub update: UpdateConfig,
     /// Keys -> the `eco window` command they run, registered on Windows;
@@ -717,6 +723,7 @@ impl Config {
             hide_from_share: raw.ui.hide_from_share,
             tray: raw.ui.tray,
             notifications: raw.ui.notifications,
+            detect_calls: raw.ui.detect_calls,
             appearance: raw.ui.appearance,
             update: raw.update,
             shortcuts: raw.shortcuts,
@@ -749,6 +756,7 @@ impl Config {
                 hide_from_share: self.hide_from_share,
                 tray: self.tray,
                 notifications: self.notifications,
+                detect_calls: self.detect_calls,
                 appearance: self.appearance.clone(),
             },
             update: self.update.clone(),
@@ -2123,6 +2131,25 @@ mod tests {
         assert!(!config.tray);
         assert!(from_old(config.to_value()).unwrap().notifications);
         assert!(error_of(with("ui", json!({"notifications": "yes"}))).contains("invalid config"));
+    }
+
+    #[test]
+    fn call_detection_defaults_to_off_and_round_trips() {
+        assert!(!from_old(raw()).unwrap().detect_calls);
+        let config = from_old(with("ui", json!({"detect_calls": true}))).unwrap();
+        assert!(config.detect_calls);
+        assert!(!config.notifications);
+        assert!(from_old(config.to_value()).unwrap().detect_calls);
+        assert!(error_of(with("ui", json!({"detect_calls": "yes"}))).contains("invalid config"));
+        // Off is left out of the file; on is written and read back.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&from_old(raw()).unwrap(), &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("detect_calls"));
+        save(&config, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("detect_calls = true"), "{written}");
+        assert!(load(&path).unwrap().detect_calls);
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::adapters::vad_silero::{SileroModel, SileroVad};
 use crate::adapters::webvtt;
 use crate::config::{self, Config, ConfigError, Key, ModelType, Resolved, SecretConfig};
 use crate::domain::assistant::{Assistant, ContextSlot, Emit, Model, Reviewer, Setup, Translating};
+use crate::domain::call_detect;
 use crate::domain::channel::{
     Captured, CapturedStream, Listeners, Reopen, Transcriber, Trouble, Utterance, capture_channel,
     monitor_channel, transcribe,
@@ -50,8 +51,9 @@ use crate::import;
 use crate::installer;
 use crate::paths;
 use crate::ports::{
-    AudioDevices, AudioError, AudioSource, Device, EchoError, LanguageModel, Notifier, PeopleStore,
-    SessionLog, SpeechToText, StreamingSpeechToText, TranscriptionBilling, WindowControl,
+    AudioDevices, AudioError, AudioSource, CallDetectError, CallDetector, Device, EchoError,
+    LanguageModel, Notifier, PeopleStore, SessionLog, SpeechToText, StreamingSpeechToText,
+    TranscriptionBilling, WindowControl,
 };
 use crate::{automatic, presets};
 
@@ -111,6 +113,20 @@ pub fn removal_notifier() -> Arc<dyn Notifier> {
 #[cfg(windows)]
 pub fn removal_notifier() -> Arc<dyn Notifier> {
     Arc::new(crate::adapters::notify_windows::Toasts::unregistered())
+}
+
+/// The platform's call detection (docs/design.md §15): PipeWire's streams and
+/// Hyprland's windows on Linux.
+#[cfg(target_os = "linux")]
+fn call_detector() -> Arc<dyn CallDetector> {
+    Arc::new(crate::adapters::call_detector_linux::LinuxCalls::default())
+}
+
+/// The platform's call detection (docs/design.md §15): none yet on Windows and
+/// macOS, where it says so instead of finding nothing.
+#[cfg(not(target_os = "linux"))]
+fn call_detector() -> Arc<dyn CallDetector> {
+    Arc::new(crate::adapters::call_detector_unsupported::NoCalls)
 }
 
 /// The texts notifications read: the interface's language pack, in the
@@ -1672,6 +1688,10 @@ struct Session {
     updates: Updates,
     /// The daily check for a newer eco, while the config asks for it.
     daily: Option<JoinHandle<()>>,
+    /// The platform's call detection, asked while the config asks for it.
+    detector: Arc<dyn CallDetector>,
+    /// The call detection running, while the config asks for it.
+    calls: Option<JoinHandle<()>>,
     /// Hears every event emitted; told which windows are active.
     notifications: Arc<Notifications>,
 }
@@ -1717,6 +1737,7 @@ impl Session {
         stop(self.pipeline.take()).await;
         stop(self.importing.take()).await;
         stop(self.daily.take()).await;
+        stop(self.calls.take()).await;
         self.background.shutdown().await;
         self.windows.close().await;
     }
@@ -1780,6 +1801,34 @@ impl Session {
         match (check, &self.daily) {
             (true, None) => self.daily = Some(tokio::spawn(self.updates.clone().daily())),
             (false, Some(_)) => stop(self.daily.take()).await,
+            _ => {}
+        }
+    }
+
+    /// Look for calls while the config asks for it, and only then: off, no task
+    /// runs and the detector is never asked.
+    async fn check_calls(&mut self) {
+        match (self.current.detect_calls, &self.calls) {
+            (true, None) => {
+                let detector = Arc::clone(&self.detector);
+                let notifications = Arc::clone(&self.notifications);
+                let emit = Arc::clone(&self.emit);
+                let recording = self.assistant.listening();
+                let prompt = Arc::new(move |found: call_detect::CallPrompt| {
+                    notifications.call_detected(&found.app, found.title.as_deref());
+                });
+                let report = Arc::new(move |failure: CallDetectError| {
+                    (emit)(error(
+                        "call_detection.unsupported",
+                        failure.to_string(),
+                        json!({}),
+                    ));
+                });
+                self.calls = Some(tokio::spawn(call_detect::watch(
+                    detector, recording, prompt, report,
+                )));
+            }
+            (false, Some(_)) => stop(self.calls.take()).await,
             _ => {}
         }
     }
@@ -1851,6 +1900,7 @@ impl Session {
                 self.windows.tray_again();
                 self.restart().await;
                 self.check_daily().await;
+                self.check_calls().await;
                 (self.emit)(json!({"type": "config_saved"}));
             }
             Err(failure) => (self.emit)(error(
@@ -2877,10 +2927,13 @@ pub async fn run(
         overlay_open,
         updates,
         daily: None,
+        detector: call_detector(),
+        calls: None,
         notifications,
     };
     session.restart().await;
     session.check_daily().await;
+    session.check_calls().await;
     session.serve(received, stop_signal()?).await;
     Ok(())
 }
@@ -2989,7 +3042,10 @@ mod tests {
     use crate::adapters::window_host::HostWindows;
     use crate::domain::notifications::testing::Shown;
     use crate::domain::segmenter::Segment;
-    use crate::ports::{EchoCancelling, FRAME_SAMPLES, Frame, Heard, TranscriptionError};
+    use crate::ports::{
+        DetectedCall, EchoCancelling, FRAME_SAMPLES, Frame, Heard, TranscriptionError,
+    };
+    use std::sync::atomic::AtomicUsize;
 
     fn raw() -> Value {
         json!({
@@ -4082,7 +4138,50 @@ esac"#;
         fakes: update::testing::Fakes,
         /// The notifications shown.
         shown: Arc<Shown>,
+        /// The calls the detector answers, and how often it was asked.
+        detector: Arc<FakeCalls>,
         dir: tempfile::TempDir,
+    }
+
+    /// Call detection a test answers for, counting how often it is asked.
+    #[derive(Default)]
+    struct FakeCalls {
+        calls: Mutex<Vec<DetectedCall>>,
+        unsupported: AtomicBool,
+        asked: AtomicUsize,
+    }
+
+    impl FakeCalls {
+        fn going_on(&self, calls: &[(&str, Option<&str>)]) {
+            *self.calls.lock().unwrap() = calls
+                .iter()
+                .map(|(app, title)| DetectedCall {
+                    app: (*app).into(),
+                    title: title.map(String::from),
+                })
+                .collect();
+        }
+        fn unsupported(&self) {
+            self.unsupported.store(true, Ordering::SeqCst);
+        }
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CallDetector for FakeCalls {
+        fn active(&self) -> BoxFuture<'static, Result<Vec<DetectedCall>, CallDetectError>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let calls = self.calls.lock().unwrap().clone();
+            let unsupported = self.unsupported.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if unsupported {
+                    Err(CallDetectError::Unsupported)
+                } else {
+                    Ok(calls)
+                }
+            })
+        }
     }
 
     /// Diarizes nothing: no speaker model is set up.
@@ -4129,6 +4228,7 @@ esac"#;
             current.notifications,
             interface_texts(&current),
         ));
+        let detector = Arc::new(FakeCalls::default());
         let session = Session {
             config_path: dir.path().join("config.toml"),
             current,
@@ -4155,6 +4255,8 @@ esac"#;
             overlay_open: Arc::default(),
             updates,
             daily: None,
+            detector: Arc::clone(&detector) as Arc<dyn CallDetector>,
+            calls: None,
             notifications,
         };
         Daemon {
@@ -4164,6 +4266,7 @@ esac"#;
             exits,
             fakes,
             shown,
+            detector,
             dir,
         }
     }
@@ -4893,6 +4996,64 @@ esac"#;
         d.line(&format!("config.set {saved}")).await;
         d.session.notifications.heard(&failed);
         assert!(d.shown.taken().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn calls_are_looked_for_only_while_detection_is_on_and_never_start_a_session() {
+        let mut pinned = raw();
+        pinned["ui"] = json!({"language": "en-US"});
+        let mut d = daemon(pinned);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(d.detector.asked(), 0, "off: nothing polls");
+        assert!(d.shown.taken().is_empty());
+
+        d.detector.going_on(&[("Zoom", Some("Standup"))]);
+        d.session.current.detect_calls = true;
+        d.session.check_calls().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            d.shown.taken(),
+            [(
+                "Call detected".to_string(),
+                "Zoom · Standup · start a session?".to_string(),
+                crate::ports::Urgency::Normal
+            )]
+        );
+        assert!(
+            d.session.assistant.live().is_empty(),
+            "a prompt starts nothing"
+        );
+        assert!(
+            d.events.lock().unwrap().is_empty(),
+            "no event, a notification"
+        );
+
+        // The same call going on prompts nothing again.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(d.shown.taken().is_empty());
+
+        // Off again, the detector is not asked any more.
+        let asked = d.detector.asked();
+        d.session.current.detect_calls = false;
+        d.session.check_calls().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(d.detector.asked(), asked, "off again: nothing polls");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsupported_call_detection_says_so_once_when_enabled() {
+        let mut d = daemon(raw());
+        d.detector.unsupported();
+        d.session.current.detect_calls = true;
+        d.session.check_calls().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            said(&d.events.lock().unwrap().clone()),
+            ["call_detection.unsupported"]
+        );
+        let asked = d.detector.asked();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(d.detector.asked(), asked, "reported once, not asked again");
     }
 
     #[test]
