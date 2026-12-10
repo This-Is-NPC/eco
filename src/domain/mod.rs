@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod notifications;
 pub mod people;
 pub mod prompts;
+pub mod replacements;
 pub mod segmenter;
 pub mod session;
 pub mod transcribers;

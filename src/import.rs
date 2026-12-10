@@ -20,6 +20,7 @@ use crate::domain::channel::{
 };
 use crate::domain::diarization::{Diarization, Recording, label_lines};
 use crate::domain::events::{Event, Outages, error, log_alert};
+use crate::domain::replacements::{self, Rule};
 use crate::domain::segmenter::{Segment, SegmenterConfig};
 use crate::domain::session::{ENDED, HeardBy, IMPORT, Session, now, recorded_at};
 use crate::paths;
@@ -40,6 +41,8 @@ pub struct Request {
     /// When the recording began, in seconds since the epoch, as the user gave it;
     /// otherwise the file tells.
     pub started_at: Option<f64>,
+    /// What rewrites each line before it is kept, in order.
+    pub replacements: Vec<Rule>,
 }
 
 /// The session being imported; it ends however the import stops — finished, failed
@@ -241,7 +244,8 @@ async fn transcript(request: Request, started_at: f64, log: &dyn SessionLog, emi
         let mut session = importing.session.lock().expect("not poisoned");
         for cue in &cues {
             let who = cue.speaker.as_deref().unwrap_or(&request.participant);
-            session.hear_at(who, &cue.text, started_at + cue.start);
+            let text = replacements::apply(&request.replacements, &cue.text);
+            session.hear_at(who, &text, started_at + cue.start);
         }
         let id = session.id.clone();
         emit(json!({"type": "import_progress", "id": id, "done_s": total, "total_s": total}));
@@ -314,7 +318,8 @@ async fn media(
         let mut session = importing.session.lock().expect("not poisoned");
         let mut spans = spans.lock().expect("not poisoned");
         for phrase in &heard.phrases {
-            session.hear_at(&heard.who, &phrase.text, started_at + phrase.start);
+            let text = replacements::apply(&request.replacements, &phrase.text);
+            session.hear_at(&heard.who, &text, started_at + phrase.start);
             spans.push((phrase.start, phrase.end));
         }
         progress(heard.end());
@@ -537,6 +542,17 @@ mod tests {
             model: "whisper".into(),
             per_minute: Some(0.006),
             started_at: Some(STARTED),
+            replacements: Vec::new(),
+        }
+    }
+
+    /// A replacement rule matching whole words, any case.
+    fn rule(from: &str, to: &str) -> Rule {
+        Rule {
+            from: from.into(),
+            to: to.into(),
+            case_sensitive: false,
+            whole_word: true,
         }
     }
 
@@ -786,6 +802,23 @@ mod tests {
         assert_eq!(said, ["line 1", "line 2"]);
     }
 
+    /// Each phrase is rewritten before it becomes a line.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn imported_audio_lines_are_replaced() {
+        let stores = stores();
+        let wav = two_phrases(stores.directory.path());
+        let mut to_import = request(&wav);
+        to_import.replacements = vec![rule("line 1", "first"), rule("line 2", "second")];
+        let events = stores.import(to_import, &Stt::default(), || None).await;
+
+        let said: Vec<String> = lines(&stores.stored(&events))
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(said, ["first", "second"]);
+    }
+
     /// A streaming STT's finished phrases are the lines; its words so far and
     /// its request are not kept.
     #[cfg(unix)]
@@ -807,6 +840,24 @@ mod tests {
         assert_eq!(lines(&records), [("Ana".into(), "all of it".into(), 1.0)]);
         assert!(of_type(&records, "listening").is_empty());
         assert!(of_type(&records, "billed").is_empty());
+    }
+
+    /// A streaming STT's finished phrases are rewritten too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streamed_phrases_are_replaced() {
+        let stores = stores();
+        let wav = two_phrases(stores.directory.path());
+        let mut to_import = request(&wav);
+        to_import.replacements = vec![rule("all of it", "everything")];
+        let events = stores
+            .hear(to_import, Transcriber::Stream(&Streamed(4.0)), || None)
+            .await;
+
+        assert_eq!(
+            lines(&stores.stored(&events)),
+            [("Ana".into(), "everything".into(), 1.0)]
+        );
     }
 
     /// A phrase that ends past the file, from padding, reports the file done.
@@ -1097,6 +1148,30 @@ mod tests {
             ]
         );
         assert_eq!(of_type(&records, "transcriber")[0]["model"], Value::Null);
+    }
+
+    /// Replacement rules rewrite a transcript's cues before they are kept.
+    #[tokio::test]
+    async fn a_transcript_is_replaced_before_it_is_kept() {
+        let stores = stores();
+        let path = stores.directory.path().join("call.vtt");
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n<v Bruna>Kubernets is up.</v>\n\n\
+                   00:00:04.000 --> 00:00:06.000\nsao paulo too\n";
+        std::fs::write(&path, vtt).unwrap();
+        let mut to_import = request(&path);
+        to_import.replacements = vec![
+            rule("Kubernets", "Kubernetes"),
+            rule("sao paulo", "São Paulo"),
+        ];
+        let events = stores.import(to_import, &Stalled::default(), || None).await;
+
+        assert_eq!(
+            lines(&stores.stored(&events)),
+            [
+                ("Bruna".into(), "Kubernetes is up.".into(), 1.0),
+                ("Ana".into(), "São Paulo too".into(), 4.0)
+            ]
+        );
     }
 
     /// A transcript without cues, or not text, fails before any session exists.

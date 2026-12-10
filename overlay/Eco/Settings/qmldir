@@ -36,3 +36,4 @@ SkillView 1.0 SkillView.qml
 SkillsSection 1.0 SkillsSection.qml
 SlotView 1.0 SlotView.qml
 VocabularyDialog 1.0 VocabularyDialog.qml
+ReplacementsDialog 1.0 ReplacementsDialog.qml

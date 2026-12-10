@@ -22,6 +22,7 @@ use crate::domain::people::{GUESSING, Match, Person, SUGGESTING, ranked};
 use crate::domain::prompts::{
     LANGUAGES, action_request, conversation, question_request, review, translation,
 };
+use crate::domain::replacements;
 use crate::domain::session::{
     ENDED, Entry, HeardBy, INTERRUPTED, LIVE, LineError, LogError, Note, PAUSED, Page, RECORDING,
     Rate, Recut, Session, Source, Speech, Suggestion, Unclosed, folded, now, same_tag, summarize,
@@ -224,6 +225,8 @@ pub struct Setup {
     pub kinds: Vec<String>,
     /// The user's lines that repeat the others' are dropped as leaked audio.
     pub drop_echoes: bool,
+    /// What rewrites each finalized line before it is kept or shown, in order.
+    pub replacements: Vec<replacements::Rule>,
     /// Interface language pack, or "auto" to follow the system.
     pub ui_language: String,
     /// Interface preset and custom colors, sent to every window.
@@ -2586,6 +2589,7 @@ impl Assistant {
             .and_then(|setup| setup.participants.iter().find(|p| p.1))
             .map(|p| p.0.clone());
         let text = utterance.text();
+        let text = replacements::apply(&setup.replacements, &text);
         // The lines `pick` keeps from the last few seconds, as (at, text).
         let recent = |session: &Session,
                       since: f64,
@@ -3760,6 +3764,7 @@ mod tests {
             languages: vec!["auto".into(), "pt".into(), "ja".into()],
             kinds: vec!["meeting".into(), "idea".into()],
             drop_echoes: true,
+            replacements: Vec::new(),
             ui_language: "ja-JP".into(),
             appearance: json!({"preset": "light", "colors": {}}),
             slots,

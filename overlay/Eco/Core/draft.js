@@ -271,6 +271,10 @@ function normalised(d) {
   next.kinds = next.kinds.map(trim)
   next.stt.languages = next.stt.languages.map(code => code.trim().toLowerCase())
   next.stt.vocabulary = (next.stt.vocabulary || []).map(term => term.trim()).filter(term => term)
+  next.stt.replacements = (next.stt.replacements || []).map(rule => ({
+    from: (rule.from || "").trim(), to: (rule.to || "").trim(),
+    case_sensitive: !!rule.case_sensitive, whole_word: rule.whole_word !== false
+  })).filter(rule => rule.from || rule.to)
   next.actions.forEach(action => {
     action.name = trim(action.name)
     if (action.model)
@@ -345,6 +349,20 @@ function removal(draft, index) {
   return { moves: moves, reviewerOff: !!draft.reviewer && !!draft.reviewer.enabled && draft.reviewer.model === entry.name }
 }
 
+// What keeps the replacement `rules` from saving: `missing`, the indices of
+// rules with only one side filled, and `repeated`, whether two rules would
+// match the same text the same way (both any case, or both exactly).
+function replacementProblems(rules) {
+  const kept = (rules || []).map(rule => ({
+    from: (rule.from || "").trim(), to: (rule.to || "").trim(), case_sensitive: !!rule.case_sensitive
+  }))
+  const missing = []
+  kept.forEach((rule, i) => { if (!rule.from !== !rule.to) missing.push(i) })
+  const keys = kept.filter(rule => rule.from && rule.to)
+    .map(rule => (rule.case_sensitive ? "=" : "~") + (rule.case_sensitive ? rule.from : rule.from.toLowerCase()))
+  return { missing: missing, repeated: new Set(keys).size !== keys.length }
+}
+
 // What keeps the draft `d` from saving, each on the field it concerns, in the
 // order of the settings tabs: {path, key, typed}. `path` names the field
 // ("actions.2", "models.0.model"), `key` its message; `typed` marks what is
@@ -396,6 +414,10 @@ function problems(d) {
   const vocabulary = (d.stt.vocabulary || []).map(term => term.trim())
   if (vocabulary.some(term => !term) || new Set(vocabulary.map(term => term.toLowerCase())).size !== vocabulary.length)
     add("stt.vocabulary", "settings.invalid_vocabulary")
+  const replacement = replacementProblems(d.stt.replacements)
+  replacement.missing.forEach(i => add("stt.replacements." + i, "settings.invalid_replacements"))
+  if (replacement.repeated)
+    add("stt.replacements", "settings.invalid_replacements")
   // A default may name no model, as before any is registered; one it names is registered.
   if (d.stt.model.trim() && !typed("transcription").includes(d.stt.model.trim()))
     add("stt.model", "settings.invalid_transcriber")

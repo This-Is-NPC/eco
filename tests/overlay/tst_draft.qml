@@ -248,6 +248,25 @@ TestCase {
     compare(paths(d), ["stt.vocabulary"])
   }
 
+  // A replacement list saves trimmed with both flags filled, blank rows gone;
+  // it is refused while a rule misses a side or two would match the same text
+  // the same way.
+  function test_replacements_are_saved_trimmed_and_must_be_complete_and_unique() {
+    const d = draft([], "", "")
+    d.stt.replacements = [{ from: " Kubernets ", to: " Kubernetes " }, { from: " ", to: "" }]
+    compare(paths(d), [])
+    compare(Draft.normalised(d).stt.replacements, [{ from: "Kubernets", to: "Kubernetes", case_sensitive: false, whole_word: true }])
+    d.stt.replacements = [{ from: "Kubernets", to: "" }]
+    compare(paths(d), ["stt.replacements.0"])
+    d.stt.replacements = [{ from: "Eco", to: "a" }, { from: "eco", to: "b" }]
+    compare(paths(d), ["stt.replacements"])
+    // Matching case exactly is another way to match, so it may repeat.
+    d.stt.replacements = [{ from: "Eco", to: "a" }, { from: "Eco", to: "b", case_sensitive: true }]
+    compare(paths(d), [])
+    d.stt.replacements = [{ from: "a", to: "b", whole_word: false }]
+    compare(Draft.normalised(d).stt.replacements, [{ from: "a", to: "b", case_sensitive: false, whole_word: false }])
+  }
+
   // An item's edit is made again on a saved config another save changed, only
   // while the lists the item lives in, and every list its edit reached, are
   // untouched there.

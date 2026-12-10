@@ -32,6 +32,8 @@ SettingsSection {
     return [
       { text: I18n.t("settings.vocabulary"), icon: "edit", tip: I18n.t("settings.vocabulary_tip"),
         enabled: !Eco.configSaving, run: () => glossary.ask(config.stt.vocabulary || []) },
+      { text: I18n.t("settings.replacements"), icon: "merge", tip: I18n.t("settings.replacements_tip"),
+        enabled: !Eco.configSaving, run: () => rewrites.ask(config.stt.replacements || []) },
       { text: I18n.t("settings.default"), icon: "check",
         tip: I18n.t(row === null ? "settings.pick_row_tip" : is ? "settings.language_is_default" : "settings.language_default_tip"),
         enabled: row !== null && !is && !Eco.configSaving, run: () => settings.saveNow(d => d.stt.language = row.id) }
@@ -41,5 +43,10 @@ SettingsSection {
   // The glossary dialog; what it keeps is saved at once.
   readonly property VocabularyDialog glossary: VocabularyDialog {
     onSaved: terms => section.settings.saveNow(d => d.stt.vocabulary = terms)
+  }
+
+  // The replacements dialog; what it keeps is saved at once.
+  readonly property ReplacementsDialog rewrites: ReplacementsDialog {
+    onSaved: rules => section.settings.saveNow(d => d.stt.replacements = rules)
   }
 }

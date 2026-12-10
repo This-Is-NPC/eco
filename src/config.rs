@@ -77,6 +77,39 @@ fn default_languages() -> Vec<String> {
     ["auto", "pt", "en", "es"].map(String::from).to_vec()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One rewrite of a finalized transcription line: the text often misheard and
+/// how to write it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementRule {
+    /// The text as transcription gets it wrong.
+    pub from: String,
+    /// What to write instead.
+    pub to: String,
+    /// Match `from` as written; otherwise any case matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub case_sensitive: bool,
+    /// Match whole words only, never inside a longer one.
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub whole_word: bool,
+}
+
+impl ReplacementRule {
+    /// The rule the replacement engine applies.
+    fn rule(&self) -> crate::domain::replacements::Rule {
+        crate::domain::replacements::Rule {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+        }
+    }
+}
+
 /// Transcription: the model that transcribes sessions whose kind names none, and
 /// the language it hears.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +128,9 @@ pub struct SttConfig {
     /// the names of the people they have named are sent beside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocabulary: Vec<String>,
+    /// What finalized lines are rewritten with, in order, live or imported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<ReplacementRule>,
 }
 
 /// Where a provider's key comes from.
@@ -136,6 +172,14 @@ impl SttConfig {
     fn default_language() -> String {
         "pt".into()
     }
+
+    /// The replacement rules the transcript engine applies, in order.
+    pub fn replacement_rules(&self) -> Vec<crate::domain::replacements::Rule> {
+        self.replacements
+            .iter()
+            .map(ReplacementRule::rule)
+            .collect()
+    }
 }
 
 impl Default for SttConfig {
@@ -145,6 +189,7 @@ impl Default for SttConfig {
             language: Self::default_language(),
             languages: default_languages(),
             vocabulary: Vec::new(),
+            replacements: Vec::new(),
         }
     }
 }
@@ -883,6 +928,28 @@ impl Config {
             .collect();
         if !distinct(&terms) {
             return fail("vocabulary terms must not repeat, whatever their case");
+        }
+        for rule in &stt.replacements {
+            let plain = |text: &str| {
+                text.trim() == text && !text.is_empty() && !text.chars().any(char::is_control)
+            };
+            if !plain(&rule.from) || !plain(&rule.to) {
+                return fail(
+                    "replacement rules must be trimmed, not empty and without control characters",
+                );
+            }
+        }
+        // A misheard text appears once per sensitivity: case-insensitive rules
+        // compare without case, case-sensitive ones as written.
+        let mut misheard = HashSet::new();
+        for rule in &stt.replacements {
+            let key = match rule.case_sensitive {
+                true => format!("={}", rule.from),
+                false => format!("~{}", rule.from.to_lowercase()),
+            };
+            if !misheard.insert(key) {
+                return fail("replacement rules must not repeat a misheard text");
+            }
         }
         let names: Vec<&String> = self.participants.iter().map(|p| &p.name).collect();
         if !distinct(&names) || names.iter().any(|name| name.trim().is_empty()) {
@@ -1832,6 +1899,7 @@ mod tests {
         assert_eq!(config.stt.languages, ["auto", "pt", "en", "es"]);
         assert_eq!(config.stt.language, "pt");
         assert_eq!(config.stt.vocabulary, Vec::<String>::new());
+        assert_eq!(config.stt.replacements, Vec::<ReplacementRule>::new());
     }
 
     #[test]
@@ -1864,6 +1932,101 @@ mod tests {
             ));
             assert!(error.contains(message), "{error:?} lacks {message:?}");
         }
+    }
+
+    #[test]
+    fn replacements_round_trip_with_their_defaults_and_must_be_plain_and_unique() {
+        let rules = json!([
+            {"from": "Kubernets", "to": "Kubernetes"},
+            {"from": "São", "to": "Sao", "case_sensitive": true, "whole_word": false}
+        ]);
+        let config = from_old(with(
+            "stt",
+            json!({"model": "whisper", "replacements": rules}),
+        ))
+        .unwrap();
+        assert_eq!(
+            config.stt.replacements[0],
+            ReplacementRule {
+                from: "Kubernets".into(),
+                to: "Kubernetes".into(),
+                case_sensitive: false,
+                whole_word: true
+            }
+        );
+        assert_eq!(
+            config.stt.replacements[1],
+            ReplacementRule {
+                from: "São".into(),
+                to: "Sao".into(),
+                case_sensitive: true,
+                whole_word: false
+            }
+        );
+        assert_eq!(from_old(config.to_value()).unwrap(), config);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[[stt.replacements]]"));
+        // What differs from a default is written; the defaults are not.
+        assert_eq!(written.matches("case_sensitive = true").count(), 1);
+        assert_eq!(written.matches("whole_word = false").count(), 1);
+        assert!(!written.contains("case_sensitive = false"));
+        assert!(!written.contains("whole_word = true"));
+        assert_eq!(
+            load(&path).unwrap().stt.replacements,
+            config.stt.replacements
+        );
+        // An empty list writes no line at all.
+        let plain = from_old(raw()).unwrap();
+        save(&plain, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("replacements"));
+        let cases = [
+            (
+                json!([{"from": " Kubernets", "to": "Kubernetes"}]),
+                "trimmed",
+            ),
+            (json!([{"from": "Kubernets", "to": ""}]), "trimmed"),
+            (json!([{"from": "two\nlines", "to": "x"}]), "control"),
+            (
+                json!([{"from": "Kubernets", "to": "a"}, {"from": "kubernets", "to": "b"}]),
+                "repeat",
+            ),
+            (
+                json!([
+                    {"from": "Eco", "to": "a", "case_sensitive": true},
+                    {"from": "Eco", "to": "b", "case_sensitive": true}
+                ]),
+                "repeat",
+            ),
+        ];
+        for (replacements, message) in cases {
+            let error = error_of(with(
+                "stt",
+                json!({"model": "whisper", "replacements": replacements}),
+            ));
+            assert!(error.contains(message), "{error:?} lacks {message:?}");
+        }
+        // The same text may be replaced once matching any case and once exactly.
+        let both = json!([
+            {"from": "Eco", "to": "a"},
+            {"from": "Eco", "to": "b", "case_sensitive": true}
+        ]);
+        assert!(
+            from_old(with(
+                "stt",
+                json!({"model": "whisper", "replacements": both})
+            ))
+            .is_ok()
+        );
+        // Unknown fields are refused.
+        let unknown = json!([{"from": "a", "to": "b", "regex": true}]);
+        let error = error_of(with(
+            "stt",
+            json!({"model": "whisper", "replacements": unknown}),
+        ));
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]

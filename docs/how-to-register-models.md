@@ -247,6 +247,13 @@ speaker once helps every later session hear them. Each provider takes only what
 it can hold (Nova-3 keyterms, Scribe keyterms, a Whisper prompt), so a long list
 never breaks a request.
 
+**What it keeps getting wrong.** **REPLACEMENTS**, beside it, rewrites the text
+once the transcription is final, before the line is kept or shown: each rule
+says what was misheard and how to spell it. A rule matches whole words, in any
+case, unless you turn either off. Rules run in the order listed, once, so one
+rule never matches inside another's result. Live sessions and imported files
+follow the same rules.
+
 ## 4. Say which model does what
 
 **The first model of each type is its default.** Register one chat model and
@@ -319,6 +326,10 @@ above:
 ```toml
 [stt]
 model = "deepgram"                     # the default transcription model
+
+[[stt.replacements]]                  # rewrites finalized lines, in order
+from = "Kubernets"                    # as transcription often hears it
+to = "Kubernetes"                     # what it is written as
 
 [llm]
 model = "gemini"                       # the default assistant

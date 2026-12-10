@@ -1231,6 +1231,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         languages: config.stt.languages.clone(),
         kinds: config.kinds.clone(),
         drop_echoes: config.audio.drop_echoes,
+        replacements: config.stt.replacement_rules(),
         ui_language: config.ui_language.clone(),
         appearance: serde_json::to_value(&config.appearance).expect("appearance serializes"),
         transcription: kind_transcribers.clone(),
@@ -2144,6 +2145,7 @@ impl Session {
             model: stt_config.name.clone(),
             per_minute: stt_config.price_per_minute,
             started_at: request.get("started_at").and_then(Value::as_f64),
+            replacements: config.stt.replacement_rules(),
         };
         let (vad, log, people, emit, outages) = (
             self.rig.vad.clone(),
@@ -6422,6 +6424,47 @@ esac"#;
             (&json!(id), &json!("bom"))
         );
         d.until(|event| event["text"] == "bom dia").await;
+    }
+
+    #[tokio::test]
+    async fn what_is_heard_is_replaced_before_it_is_kept_and_shown() {
+        let mut raw = raw();
+        raw["stt"]["replacements"] = json!([
+            {"from": "olá", "to": "olá!"},
+            {"from": "bom", "to": "bom dia"}
+        ]);
+        let mut d = daemon(raw);
+        d.configured().await;
+        let id = d.start("Retro").await;
+        let (assistant, emit) = (d.session.assistant.clone(), Arc::clone(&d.session.emit));
+        let outages = Outages::default();
+        let (capture, _segments) = transcribing(
+            Stt::Segments(Box::new(Says("olá"))),
+            &assistant,
+            &emit,
+            &outages,
+        );
+        capture.send(segment());
+        let line = d.until(|event| event["type"] == "transcript").await;
+        assert_eq!(
+            (&line["session"], &line["text"]),
+            (&json!(id), &json!("olá!"))
+        );
+        // A streaming transcription's finished phrase is replaced the same
+        // way, and a rule never runs again inside what it wrote.
+        let (capture, _streamed) =
+            transcribing(Stt::Stream(Box::new(Streams)), &assistant, &emit, &outages);
+        capture.send(Captured::Frame(0, vec![0; FRAME_SAMPLES]));
+        d.until(|event| event["type"] == "transcript" && event["text"] == "bom dia dia")
+            .await;
+        // The log keeps the replaced lines, not what was heard.
+        let records = d.session.log.read(&id).unwrap();
+        let kept: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["type"] == "speech")
+            .map(|record| &record["text"])
+            .collect();
+        assert_eq!(kept, [&json!("olá!"), &json!("bom dia dia")]);
     }
 
     #[tokio::test]

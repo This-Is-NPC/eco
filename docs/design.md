@@ -465,6 +465,15 @@ eco/
   under 800 bytes, well inside whisper's 224-token prompt. The terms are never
   logged. A saved config restarts the pipeline, so a changed glossary takes
   effect at once; a person named mid-session is heard from the next pipeline on.
+- **Replacements:** `[[stt.replacements]]` rewrites each finalized line before
+  it is kept or shown, live or imported: `from` is the text often misheard and
+  `to` what is written instead. `whole_word` (default true) matches only where
+  no letter, digit or `_` joins the text on a side it begins or ends with one,
+  so `eco` is not found in `economy`; `case_sensitive` (default false) matches
+  the text as written. Rules run in one pass, in order: at the earliest place
+  one matches, the first rule that does is applied, and scanning goes on after
+  what it wrote, so rules never cascade or loop. A saved config applies them at
+  once.
 - **Transcribers:** each input is captured once, into a hub; a transcriber
   reads it for one model in one language — the model of a session's kind, in
   the session's language — and every recording session listening with the same
@@ -999,6 +1008,12 @@ model = "deepgram"                          # the transcription model sessions u
 language = "pt"                             # one of `languages`
 languages = ["auto", "pt", "en", "es", "ja"] # offered by the overlay's dropdown
 vocabulary = ["Kubernetes", "São Paulo"]     # words and names to transcribe right; people's names are added
+
+[[stt.replacements]]                        # rewrites finalized lines, in order
+from = "Kubernets"                          # as transcription often hears it
+to = "Kubernetes"                           # what it is written as
+# case_sensitive = false                    # default: any case matches
+# whole_word = true                         # default: never inside a longer word
 
 [llm]
 model = "gemini"                            # the assistant: a registered model's name
@@ -2383,7 +2398,8 @@ table, then closes the window. Keys show only in the shortcuts dialog
   and returns to the table with it picked. For the row picked, MAKE DEFAULT and
   DELETE, which asks first and, for the default, names the first language
   left, the new default; the last language stays. The default transcription
-  model is set on Models.
+  model is set on Models. VOCABULARY opens the glossary and REPLACEMENTS the
+  rules that rewrite finalized lines, each saved at once.
 - **Session kinds** (`KindsSection`): the kinds, the default first (suggested
   by the start and import dialogs), each row the kind, DEFAULT on the first and
   the models its sessions transcribe and answer with, `No chat model` where
