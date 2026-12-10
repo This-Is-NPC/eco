@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use crate::domain::action::Action;
 use crate::domain::billing::{Joined, Requests, priced, shares};
 use crate::domain::channel::Utterance;
+use crate::domain::cleanup_safety::{self, CleanupDecision};
 use crate::domain::diarization::{Labelled, Labels, Said, dot, normalized};
 use crate::domain::echo;
 use crate::domain::events::{Event, error, log_alert, refusal_code};
@@ -31,13 +32,16 @@ use crate::domain::session::{
 use crate::domain::transcribers::Listening;
 use crate::ports::{
     Chunk, CompletionError, Hooks, LanguageModel, PeopleStore, Record, SessionLog,
-    TranscriptionBilling, Usage,
+    TranscriptCleaner, TranscriptionBilling, Usage,
 };
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// How many translations run at once.
 const TRANSLATIONS_AT_ONCE: usize = 3;
+
+/// How many cleanups run at once.
+const CLEANUPS_AT_ONCE: usize = 2;
 
 /// How many stored sessions stay in memory once read or asked about; past it,
 /// the least recently used idle one leaves, its log still holding all of it.
@@ -148,6 +152,17 @@ impl Setup {
     }
 }
 
+/// The cleaner a setup runs on each finalized line after it is kept, and how
+/// long one line may take.
+#[derive(Clone)]
+pub struct Cleanup {
+    pub cleaner: Arc<dyn TranscriptCleaner>,
+    pub timeout: Duration,
+    /// Terms a cleaned line may never lose: the glossary, people's names and
+    /// what replacements write.
+    pub protected: Arc<[String]>,
+}
+
 fn secret_of(model: Option<&Model>) -> bool {
     model.is_some_and(|model| model.secret.is_some())
 }
@@ -227,6 +242,8 @@ pub struct Setup {
     pub drop_echoes: bool,
     /// What rewrites each finalized line before it is kept or shown, in order.
     pub replacements: Vec<replacements::Rule>,
+    /// What cleans each finalized line after it is kept, when the user turned it on.
+    pub cleanup: Option<Cleanup>,
     /// Interface language pack, or "auto" to follow the system.
     pub ui_language: String,
     /// Interface preset and custom colors, sent to every window.
@@ -583,6 +600,10 @@ struct Inner {
     translating: Arc<Semaphore>,
     /// The translations asked for and not yet back, so none is asked twice.
     pending: Mutex<HashSet<String>>,
+    /// Cleanups run a few at a time, after their lines are kept.
+    cleaning: Arc<Semaphore>,
+    /// The cleanups asked for and not yet applied, by session and line, to cancel them.
+    cleanups: Mutex<HashMap<String, AbortHandle>>,
     /// What the recording sessions listen with; empty while none records.
     listening: watch::Sender<BTreeSet<Listening>>,
     /// The transcription requests whose cost is being asked for.
@@ -606,6 +627,8 @@ impl Assistant {
                 state: Mutex::new(State::default()),
                 translating: Arc::new(Semaphore::new(TRANSLATIONS_AT_ONCE)),
                 pending: Mutex::default(),
+                cleaning: Arc::new(Semaphore::new(CLEANUPS_AT_ONCE)),
+                cleanups: Mutex::default(),
                 listening,
                 pricing: Mutex::default(),
             }),
@@ -632,6 +655,7 @@ impl Assistant {
     /// Adopt a new setup; an answer streaming goes only when the new setup would
     /// answer it with another model or reviewer.
     pub fn configure(&self, setup: Arc<Setup>) {
+        self.cancel_cleanups(None);
         let mut state = self.state();
         let old = state.setup.replace(Arc::clone(&setup));
         self.listen(&mut state);
@@ -661,6 +685,7 @@ impl Assistant {
 
     /// Forget `setup` when it is still the current one: its clients are closing.
     pub fn release(&self, setup: &Arc<Setup>) {
+        self.cancel_cleanups(None);
         let mut state = self.state();
         if state
             .setup
@@ -2618,16 +2643,29 @@ impl Assistant {
             speech_event(session, &speech, utterance.latency),
             session,
         ));
-        if let Some(language) = session.translation().map(String::from) {
-            let of = Source::Line(speech.at);
-            self.translate(
-                setup,
-                &session.id,
-                &session.kind,
-                &language,
-                of,
-                speech.text.clone(),
-            );
+        // What translates the line: right away, or once a cleaner had it, so a
+        // translation never says what was cleaned away.
+        let translation = session.translation().map(String::from);
+        match (setup.cleanup.clone(), translation) {
+            (Some(cleanup), translation) => self.schedule_cleanup(
+                cleanup,
+                session.id.clone(),
+                session.kind.clone(),
+                speech.clone(),
+                translation,
+            ),
+            (None, Some(language)) => {
+                let of = Source::Line(speech.at);
+                self.translate(
+                    setup,
+                    &session.id,
+                    &session.kind,
+                    &language,
+                    of,
+                    speech.text.clone(),
+                );
+            }
+            (None, None) => {}
         }
         let line = Some((session.id.clone(), speech.at));
         let Some(user) = user.filter(|user| utterance.who != *user) else {
@@ -2648,6 +2686,127 @@ impl Assistant {
             self.emit(counted(removed, session));
         }
         line
+    }
+
+    /// Ask for the kept line `speech` of a session to be cleaned, a few at a
+    /// time; a line already waiting is not asked twice.
+    fn schedule_cleanup(
+        &self,
+        cleanup: Cleanup,
+        session_id: String,
+        kind: String,
+        speech: Speech,
+        translation: Option<String>,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let key = format!("{session_id}|{}", speech.at);
+        let mut cleanups = self.inner.cleanups.lock().expect("not poisoned");
+        let slots = Arc::clone(&self.inner.cleaning);
+        let assistant = self.clone();
+        let task_key = key.clone();
+        let task = runtime.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            assistant
+                .clean_line(cleanup, &session_id, &kind, &speech, translation.as_deref())
+                .await;
+            assistant
+                .inner
+                .cleanups
+                .lock()
+                .expect("not poisoned")
+                .remove(&task_key);
+        });
+        cleanups.insert(key, task.abort_handle());
+    }
+
+    /// Clean one kept line: the candidate is kept only if it passes the vetoes
+    /// and the line still says what was cleaned; then it is translated, if the
+    /// session translates. Anything else leaves the line as it was.
+    async fn clean_line(
+        &self,
+        cleanup: Cleanup,
+        session_id: &str,
+        kind: &str,
+        speech: &Speech,
+        translation: Option<&str>,
+    ) {
+        let raw = speech.text.clone();
+        let language = {
+            let state = self.state();
+            state
+                .loaded
+                .get(session_id)
+                .map_or_else(String::new, |session| session.language.clone())
+        };
+        let candidate = match tokio::time::timeout(
+            cleanup.timeout,
+            cleanup
+                .cleaner
+                .clean(&raw, &language, cleanup.protected.as_ref()),
+        )
+        .await
+        {
+            Ok(Ok(candidate)) => candidate,
+            // A cleaner that fails, or takes too long, leaves the line.
+            Ok(Err(_)) | Err(_) => return,
+        };
+        let CleanupDecision::Accept(candidate) =
+            cleanup_safety::verify(&raw, &candidate, &cleanup.protected)
+        else {
+            return;
+        };
+        if candidate == raw {
+            return;
+        }
+        let applied = {
+            let mut state = self.state();
+            let kept = state
+                .loaded
+                .get(session_id)
+                .and_then(|session| session.text_of(&Source::Line(speech.at)))
+                .is_some_and(|text| text == raw);
+            kept && self.edit_session(&mut state, session_id, |session| {
+                session.edit_line(&speech.who, speech.at, &candidate)
+            }) == Some(true)
+        };
+        if !applied {
+            return;
+        }
+        self.emit(json!({
+            "type": "transcript_edited", "session": session_id, "who": speech.who,
+            "at": speech.at, "text": candidate.as_str(), "cleaned": true,
+        }));
+        let Some(language) = translation else {
+            return;
+        };
+        let Some(setup) = self.state().setup.clone() else {
+            return;
+        };
+        self.translate(
+            &setup,
+            session_id,
+            kind,
+            language,
+            Source::Line(speech.at),
+            candidate,
+        );
+    }
+
+    /// Stop the cleanups of the session `of`, or every one for `None`.
+    fn cancel_cleanups(&self, of: Option<&str>) {
+        let mut cleanups = self.inner.cleanups.lock().expect("not poisoned");
+        let keys: Vec<String> = cleanups
+            .keys()
+            .filter(|key| of.is_none_or(|of| key.split('|').next() == Some(of)))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(task) = cleanups.remove(&key) {
+                task.abort();
+            }
+        }
     }
 
     /// Start an action on the open session, or on a stored one by id, replacing the
@@ -2787,6 +2946,7 @@ impl Assistant {
 
     /// Drop a loaded session from memory and stop its answers; its log keeps it.
     fn unload(&self, state: &mut State, id: &str) {
+        self.cancel_cleanups(Some(id));
         // The waiting one first, so stopping the running one starts nothing there.
         for answer in state.answers_of(id) {
             self.remove_from(state, &answer);
@@ -3682,6 +3842,99 @@ mod tests {
         Arc::new(FakeHooks::default())
     }
 
+    type Cleaned = Arc<Mutex<Vec<(String, String, Vec<String>)>>>;
+
+    /// What a fake cleaner answers: a fixed text, the line itself, or a failure.
+    #[derive(Clone)]
+    enum Reply {
+        Text(&'static str),
+        Echo,
+        Fails,
+    }
+
+    /// Keeps every cleaning it is asked for: (text, language, protected terms).
+    #[derive(Clone)]
+    struct FakeCleaner {
+        calls: Cleaned,
+        reply: Reply,
+        delay: Duration,
+    }
+
+    impl FakeCleaner {
+        fn saying(text: &'static str) -> Self {
+            Self {
+                calls: Cleaned::default(),
+                reply: Reply::Text(text),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn echoing() -> Self {
+            Self {
+                reply: Reply::Echo,
+                ..Self::saying("")
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                reply: Reply::Fails,
+                ..Self::saying("")
+            }
+        }
+
+        fn slow(delay: Duration) -> Self {
+            Self {
+                delay,
+                ..Self::echoing()
+            }
+        }
+    }
+
+    impl TranscriptCleaner for FakeCleaner {
+        fn clean<'a>(
+            &'a self,
+            text: &'a str,
+            language: &'a str,
+            protected: &'a [String],
+        ) -> futures::future::BoxFuture<'a, Result<String, crate::ports::CleanupError>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((text.into(), language.into(), protected.to_vec()));
+            let reply = self.reply.clone();
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                match reply {
+                    Reply::Text(text) => Ok(text.into()),
+                    Reply::Echo => Ok(text.into()),
+                    Reply::Fails => Err(crate::ports::CleanupError("the model failed".into())),
+                }
+            })
+        }
+    }
+
+    /// The setup with a cleaner, and the terms it must never lose.
+    fn cleanup_setup(
+        llm: &FakeLlm,
+        cleaner: &FakeCleaner,
+        protected: &[&str],
+        timeout_ms: u64,
+    ) -> Arc<Setup> {
+        let mut setup = Arc::into_inner(setup(llm)).expect("only reference");
+        setup.cleanup = Some(Cleanup {
+            cleaner: Arc::new(cleaner.clone()),
+            timeout: Duration::from_millis(timeout_ms),
+            protected: protected
+                .iter()
+                .map(|term| (*term).to_string())
+                .collect::<Vec<_>>()
+                .into(),
+        });
+        Arc::new(setup)
+    }
+
     fn llm(deltas: &[&'static str]) -> FakeLlm {
         FakeLlm {
             deltas: deltas.to_vec(),
@@ -3765,6 +4018,7 @@ mod tests {
             kinds: vec!["meeting".into(), "idea".into()],
             drop_echoes: true,
             replacements: Vec::new(),
+            cleanup: None,
             ui_language: "ja-JP".into(),
             appearance: json!({"preset": "light", "colors": {}}),
             slots,
@@ -3796,12 +4050,20 @@ mod tests {
     type Events = Arc<Mutex<Vec<Event>>>;
 
     fn with_log(llm: &FakeLlm, log: Arc<dyn SessionLog>, session: bool) -> (Assistant, Events) {
+        with_setup(setup(llm), log, session)
+    }
+
+    fn with_setup(
+        setup: Arc<Setup>,
+        log: Arc<dyn SessionLog>,
+        session: bool,
+    ) -> (Assistant, Events) {
         let events: Events = Arc::default();
         let sink = Arc::clone(&events);
         let people = Arc::new(PeopleFiles::new(std::env::temp_dir().join("eco-no-people")));
         let emit: Emit = Arc::new(move |event| sink.lock().unwrap().push(event));
         let assistant = Assistant::new(emit, log, people, no_hooks());
-        assistant.configure(setup(llm));
+        assistant.configure(setup);
         if session {
             assistant.start("Entrevista", "meeting", "pt", None);
         }
@@ -4216,6 +4478,171 @@ mod tests {
             detail["session"]["translating"], "ja",
             "a refused language leaves the translation as it was"
         );
+    }
+
+    /// The text a session holds at the line `at`.
+    fn stored_text(assistant: &Assistant, at: f64) -> Option<String> {
+        let state = assistant.state();
+        state
+            .session()?
+            .text_of(&Source::Line(at))
+            .map(String::from)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_cleaner_keeps_the_line_and_asks_nothing() {
+        let cleaner = FakeCleaner::saying("Hello.");
+        let calls = Arc::clone(&cleaner.calls);
+        let (assistant, events) = make(&llm(&[]), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello"));
+        settle().await;
+        assert_eq!(count(&events, "transcript_edited"), 0);
+        let at = last_of(&events, "transcript")["at"].as_f64().unwrap();
+        assert_eq!(stored_text(&assistant, at).as_deref(), Some("hello"));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleaned_line_is_edited_and_kept_cleaned() {
+        let cleaner = FakeCleaner::saying("Hello, world.");
+        let calls = Arc::clone(&cleaner.calls);
+        let setup = cleanup_setup(&llm(&[]), &cleaner, &["Kubernetes"], 1500);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello world"));
+        settle().await;
+        let at = last_of(&events, "transcript")["at"].as_f64().unwrap();
+        let edited = last_of(&events, "transcript_edited");
+        assert_eq!(
+            (
+                &edited["who"],
+                &edited["at"],
+                &edited["text"],
+                &edited["cleaned"]
+            ),
+            (
+                &json!("Recrutador"),
+                &json!(at),
+                &json!("Hello, world."),
+                &json!(true)
+            )
+        );
+        assert_eq!(
+            stored_text(&assistant, at).as_deref(),
+            Some("Hello, world.")
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].0, "hello world");
+        assert_eq!(calls[0].1, "pt");
+        assert_eq!(calls[0].2, ["Kubernetes"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn translation_follows_the_cleaned_line() {
+        let cleaner = FakeCleaner::saying("Hello, world.");
+        let english = llm(&["In English."]);
+        let setup = cleanup_setup(&english, &cleaner, &[], 1500);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        let id = assistant.state().session().unwrap().id.clone();
+        assistant.set_translation(&id, "en");
+        assistant.hear(&heard(), &utterance("Recrutador", "hello world"));
+        settle().await;
+        assert_eq!(
+            last_of(&events, "transcript_edited")["text"],
+            "Hello, world."
+        );
+        let calls = english.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c.1[1].content == "Hello, world."));
+        assert!(!calls.iter().any(|c| c.1[1].content == "hello world"));
+        assert_eq!(last_of(&events, "translated")["text"], "In English.");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleaner_that_takes_too_long_leaves_the_line() {
+        let cleaner = FakeCleaner::slow(Duration::from_secs(10));
+        let setup = cleanup_setup(&llm(&[]), &cleaner, &[], 100);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(count(&events, "transcript_edited"), 0);
+        let at = last_of(&events, "transcript")["at"].as_f64().unwrap();
+        assert_eq!(stored_text(&assistant, at).as_deref(), Some("hello"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vetoed_cleaned_line_is_left_as_heard() {
+        for (raw, answer, protected) in [
+            ("Não vou enviar.", "Vou enviar.", ""),
+            ("São 42 reais.", "São reais.", ""),
+            ("Subi no Kubernetes.", "Subi no cluster.", "Kubernetes"),
+        ] {
+            let cleaner = FakeCleaner::saying(answer);
+            let terms: Vec<&str> = if protected.is_empty() {
+                Vec::new()
+            } else {
+                vec![protected]
+            };
+            let setup = cleanup_setup(&llm(&[]), &cleaner, &terms, 1500);
+            let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+            assistant.hear(&heard(), &utterance("Recrutador", raw));
+            settle().await;
+            assert_eq!(count(&events, "transcript_edited"), 0, "{raw}");
+            let at = last_of(&events, "transcript")["at"].as_f64().unwrap();
+            assert_eq!(stored_text(&assistant, at).as_deref(), Some(raw));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleaner_that_changes_nothing_leaves_no_edit() {
+        let cleaner = FakeCleaner::echoing();
+        let calls = Arc::clone(&cleaner.calls);
+        let setup = cleanup_setup(&llm(&[]), &cleaner, &[], 1500);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello"));
+        settle().await;
+        assert_eq!(count(&events, "transcript_edited"), 0);
+        assert_eq!(calls.lock().unwrap()[0].0, "hello");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleaner_that_fails_leaves_the_line() {
+        let cleaner = FakeCleaner::failing();
+        let setup = cleanup_setup(&llm(&[]), &cleaner, &[], 1500);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello"));
+        settle().await;
+        assert_eq!(count(&events, "transcript_edited"), 0);
+        let at = last_of(&events, "transcript")["at"].as_f64().unwrap();
+        assert_eq!(stored_text(&assistant, at).as_deref(), Some("hello"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_the_user_edited_meanwhile_is_not_cleaned_over() {
+        let cleaner = FakeCleaner {
+            delay: Duration::from_secs(2),
+            ..FakeCleaner::saying("Hello.")
+        };
+        let setup = cleanup_setup(&llm(&[]), &cleaner, &[], 30_000);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello"));
+        let at = last_of(&events, "transcript")["at"].as_f64().unwrap();
+        let id = assistant.state().session().unwrap().id.clone();
+        assistant.edit_line(&id, "Recrutador", at, "my words");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        settle().await;
+        assert_eq!(stored_text(&assistant, at).as_deref(), Some("my words"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ending_a_session_stops_its_cleanup() {
+        let cleaner = FakeCleaner::slow(Duration::from_secs(10));
+        let setup = cleanup_setup(&llm(&[]), &cleaner, &[], 30_000);
+        let (assistant, events) = with_setup(setup, Arc::new(NoSessionFiles), true);
+        assistant.hear(&heard(), &utterance("Recrutador", "hello"));
+        assistant.end(None);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        settle().await;
+        assert_eq!(count(&events, "transcript_edited"), 0);
     }
 
     #[tokio::test]

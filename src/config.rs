@@ -110,6 +110,70 @@ impl ReplacementRule {
     }
 }
 
+/// Whether finalized lines are cleaned after transcription.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupMode {
+    /// Lines are kept as transcription wrote them.
+    #[default]
+    Off,
+    /// A chat model removes fillers and stutters and fixes punctuation.
+    Llm,
+}
+
+/// The shortest and longest timeout a cleanup may take, in milliseconds.
+pub const CLEANUP_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 100..=30_000;
+
+/// The default timeout of one line's cleanup, in milliseconds.
+pub const DEFAULT_CLEANUP_TIMEOUT_MS: u64 = 1_500;
+
+fn default_cleanup_timeout_ms() -> u64 {
+    DEFAULT_CLEANUP_TIMEOUT_MS
+}
+
+fn is_default_cleanup_timeout(ms: &u64) -> bool {
+    *ms == DEFAULT_CLEANUP_TIMEOUT_MS
+}
+
+/// The cleanup of finalized lines: whether it runs, with which chat model, and
+/// how long one line may take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupConfig {
+    #[serde(default)]
+    pub mode: CleanupMode,
+    /// The name of a registered chat model; empty takes the first usable one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// How long one line may take to clean before it is kept as it was.
+    #[serde(
+        default = "default_cleanup_timeout_ms",
+        skip_serializing_if = "is_default_cleanup_timeout"
+    )]
+    pub timeout_ms: u64,
+}
+
+impl CleanupConfig {
+    /// Whether a cleaner runs with this.
+    pub fn on(&self) -> bool {
+        self.mode == CleanupMode::Llm
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            mode: CleanupMode::Off,
+            model: String::new(),
+            timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
+        }
+    }
+}
+
 /// Transcription: the model that transcribes sessions whose kind names none, and
 /// the language it hears.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +195,9 @@ pub struct SttConfig {
     /// What finalized lines are rewritten with, in order, live or imported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replacements: Vec<ReplacementRule>,
+    /// What finalized lines are cleaned with after they are kept.
+    #[serde(default, skip_serializing_if = "CleanupConfig::is_default")]
+    pub cleanup: CleanupConfig,
 }
 
 /// Where a provider's key comes from.
@@ -190,6 +257,7 @@ impl Default for SttConfig {
             languages: default_languages(),
             vocabulary: Vec::new(),
             replacements: Vec::new(),
+            cleanup: CleanupConfig::default(),
         }
     }
 }
@@ -958,6 +1026,13 @@ impl Config {
             if !misheard.insert(key) {
                 return fail("replacement rules must not repeat a misheard text");
             }
+        }
+        let cleanup = &stt.cleanup;
+        if !CLEANUP_TIMEOUT_MS.contains(&cleanup.timeout_ms) {
+            return fail("cleanup timeout is between 100 and 30000 ms");
+        }
+        if !cleanup.model.is_empty() && unknown(&cleanup.model) {
+            return fail("cleanup must name a registered chat model");
         }
         let names: Vec<&String> = self.participants.iter().map(|p| &p.name).collect();
         if !distinct(&names) || names.iter().any(|name| name.trim().is_empty()) {
@@ -2033,6 +2108,68 @@ mod tests {
         let error = error_of(with(
             "stt",
             json!({"model": "whisper", "replacements": unknown}),
+        ));
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_defaults_to_off_and_writes_nothing() {
+        let config = from_old(raw()).unwrap();
+        assert_eq!(config.stt.cleanup, CleanupConfig::default());
+        assert_eq!(config.stt.cleanup.mode, CleanupMode::Off);
+        assert_eq!(config.stt.cleanup.timeout_ms, DEFAULT_CLEANUP_TIMEOUT_MS);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("cleanup"));
+    }
+
+    #[test]
+    fn cleanup_round_trips_and_names_a_registered_chat_model() {
+        let cleanup = json!({"mode": "llm", "model": "grok", "timeout_ms": 2500});
+        let config =
+            from_old(with("stt", json!({"model": "whisper", "cleanup": cleanup}))).unwrap();
+        assert_eq!(
+            config.stt.cleanup,
+            CleanupConfig {
+                mode: CleanupMode::Llm,
+                model: "grok".into(),
+                timeout_ms: 2500,
+            }
+        );
+        assert!(config.stt.cleanup.on());
+        assert_eq!(from_old(config.to_value()).unwrap(), config);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[stt.cleanup]"), "{written}");
+        assert!(written.contains("mode = \"llm\""), "{written}");
+        assert_eq!(load(&path).unwrap().stt.cleanup, config.stt.cleanup);
+        // A registered chat model is the only kind it may name.
+        for cleanup in [
+            json!({"mode": "llm", "model": "whisper"}),
+            json!({"mode": "llm", "model": "gone"}),
+        ] {
+            let error = error_of(with("stt", json!({"model": "whisper", "cleanup": cleanup})));
+            assert!(error.contains("cleanup"), "{error}");
+            assert!(error.contains("chat"), "{error}");
+        }
+        for timeout in [0, 99, 30_001] {
+            let error = error_of(with(
+                "stt",
+                json!({"model": "whisper", "cleanup": {"timeout_ms": timeout}}),
+            ));
+            assert!(error.contains("cleanup timeout"), "{error}");
+        }
+        let error = error_of(with(
+            "stt",
+            json!({"model": "whisper", "cleanup": {"mode": "local"}}),
+        ));
+        assert!(error.contains("unknown variant"), "{error}");
+        let error = error_of(with(
+            "stt",
+            json!({"model": "whisper", "cleanup": {"regex": true}}),
         ));
         assert!(error.contains("unknown field"), "{error}");
     }

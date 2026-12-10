@@ -308,4 +308,52 @@ TestCase {
     const again = Draft.rebased(people, base, edited, ["kinds.0"], null, [serve])
     compare([again.models[1].kinds, again.participants.length], [["meeting"], 1])
   }
+
+  // Cleanup is off until told otherwise; while on, its empty model follows the
+  // chat default, which is then a default for cleanup too.
+  function test_cleanup_defaults_off_and_follows_the_chat_default() {
+    const d = draft(JSON.parse(JSON.stringify(registered)), "", "")
+    d.stt.cleanup = { mode: "llm", model: "", timeout_ms: 1500 }
+    const picked = { transcription: "w", chat: "m", translation: "m", review: "m", cleanup: "m",
+      automatic: ["transcription", "translation", "review", "cleanup"] }
+    const shown = Draft.resolved(d, picked)
+    compare(shown.automatic, ["transcription", "translation", "review", "cleanup"])
+    compare(shown.draft.stt.cleanup.model, "m")
+    compare(Draft.defaults(shown.draft, "m").map(entry => entry.use), ["translation", "review", "cleanup"])
+    verify(Draft.users(shown.draft, "m").some(entry => entry.role === "cleanup"))
+    compare([d.stt.cleanup.model, d.stt.cleanup.mode], ["", "llm"])
+    Draft.makeDefault(d, "cleanup", "m")
+    compare(d.stt.cleanup, { mode: "llm", model: "m", timeout_ms: 1500 })
+    // A model renamed or removed follows in the cleanup model.
+    d.models[1].name = "m"
+    compare(Draft.rename(d, 1, "fast", "m"), "fast")
+    compare(d.stt.cleanup.model, "fast")
+    Draft.removeModel(d, 1)
+    compare(d.stt.cleanup.model, "")
+  }
+
+  // Cleanup names a registered chat model when it names one, and its timeout
+  // stays within what the daemon takes.
+  function test_cleanup_names_a_registered_chat_model_and_a_sane_timeout() {
+    const d = draft(registered, "", "")
+    d.stt.cleanup = { mode: "llm", model: "gone", timeout_ms: 1500 }
+    compare(paths(d), ["stt.cleanup.model"])
+    d.stt.cleanup = { mode: "llm", model: "m", timeout_ms: 50 }
+    compare(paths(d), ["stt.cleanup.timeout_ms"])
+    d.stt.cleanup = { mode: "llm", model: "m", timeout_ms: 30001 }
+    compare(paths(d), ["stt.cleanup.timeout_ms"])
+    d.stt.cleanup = { mode: "off", model: "m", timeout_ms: 1500 }
+    compare(paths(d), [])
+  }
+
+  // A cleanup saves trimmed, with a known mode and a timeout in bounds.
+  function test_cleanup_is_saved_trimmed_and_within_bounds() {
+    const d = draft([], "", "")
+    d.stt.cleanup = { mode: "llm", model: " m ", timeout_ms: 50000 }
+    compare(Draft.normalised(d).stt.cleanup, { mode: "llm", model: "m", timeout_ms: 30000 })
+    d.stt.cleanup = { mode: "other", model: "", timeout_ms: 5 }
+    compare(Draft.normalised(d).stt.cleanup, { mode: "off", model: "", timeout_ms: 100 })
+    delete d.stt.cleanup
+    compare(Draft.normalised(d).stt.cleanup, undefined)
+  }
 }

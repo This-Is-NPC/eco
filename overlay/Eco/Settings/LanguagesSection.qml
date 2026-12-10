@@ -34,6 +34,8 @@ SettingsSection {
         enabled: !Eco.configSaving, run: () => glossary.ask(config.stt.vocabulary || []) },
       { text: I18n.t("settings.replacements"), icon: "merge", tip: I18n.t("settings.replacements_tip"),
         enabled: !Eco.configSaving, run: () => rewrites.ask(config.stt.replacements || []) },
+      { text: I18n.t("settings.cleanup"), icon: "spark", tip: I18n.t("settings.cleanup_tip"),
+        enabled: !Eco.configSaving, run: () => cleaner.ask(config.stt.cleanup, Draft.named(config, "chat")) },
       { text: I18n.t("settings.default"), icon: "check",
         tip: I18n.t(row === null ? "settings.pick_row_tip" : is ? "settings.language_is_default" : "settings.language_default_tip"),
         enabled: row !== null && !is && !Eco.configSaving, run: () => settings.saveNow(d => d.stt.language = row.id) }
@@ -48,5 +50,10 @@ SettingsSection {
   // The replacements dialog; what it keeps is saved at once.
   readonly property ReplacementsDialog rewrites: ReplacementsDialog {
     onSaved: rules => section.settings.saveNow(d => d.stt.replacements = rules)
+  }
+
+  // The cleanup dialog; what it keeps is saved at once.
+  readonly property CleanupDialog cleaner: CleanupDialog {
+    onSaved: cleanup => section.settings.saveNow(d => d.stt.cleanup = cleanup)
   }
 }

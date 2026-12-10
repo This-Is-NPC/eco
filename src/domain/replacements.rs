@@ -15,7 +15,7 @@ pub struct Rule {
 }
 
 /// A character that makes a word: a letter or digit of any script, or `_`.
-fn word(c: char) -> bool {
+pub(crate) fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

@@ -6,6 +6,7 @@ AudioBody 1.0 AudioBody.qml
 AudioSection 1.0 AudioSection.qml
 ChildScreen 1.0 ChildScreen.qml
 ChooseView 1.0 ChooseView.qml
+CleanupDialog 1.0 CleanupDialog.qml
 ConfigWindow 1.0 ConfigWindow.qml
 ContextSection 1.0 ContextSection.qml
 GeneralSection 1.0 GeneralSection.qml

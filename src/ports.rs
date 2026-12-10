@@ -285,6 +285,23 @@ pub trait LanguageModel: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
+pub struct CleanupError(pub String);
+
+/// Rewrites one finalized line of speech into what was meant, keeping what it
+/// said: its numbers, negations, names and code.
+pub trait TranscriptCleaner: Send + Sync {
+    /// `text` cleaned, in `language` (a code, or "auto"), keeping every term in
+    /// `protected` that it holds.
+    fn clean<'a>(
+        &'a self,
+        text: &'a str,
+        language: &'a str,
+        protected: &'a [String],
+    ) -> BoxFuture<'a, Result<String, CleanupError>>;
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct StoreError(pub String);
 
 /// The people the user has named, and the voices of each session's speakers, kept

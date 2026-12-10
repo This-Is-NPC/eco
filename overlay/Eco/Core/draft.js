@@ -67,6 +67,8 @@ function answering(draft, use, kind, action) {
     steps.push(serving(draft, use, kind))
   if (use === "translation")
     steps.push(draft.translation && draft.translation.model || "")
+  if (use === "cleanup")
+    steps.push(draft.stt.cleanup && draft.stt.cleanup.model || "")
   steps.push(use === "transcription" ? draft.stt.model : draft.llm.model)
   const at = steps.findIndex(known)
   return { name: at < 0 ? "" : steps[at], own: at === 0 }
@@ -80,7 +82,8 @@ function serves(draft, entry, use, kind, action) {
 
 // The draft with the model the daemon picked (`defaults`, its default_models)
 // in each role left empty that the daemon lists as automatic, and those roles:
-// {draft, automatic} among "transcription", "chat", "translation", "review".
+// {draft, automatic} among "transcription", "chat", "translation", "review" and
+// "cleanup" (while transcript cleanup is on).
 function resolved(draft, defaults) {
   const next = JSON.parse(JSON.stringify(draft))
   const automatic = []
@@ -95,13 +98,17 @@ function resolved(draft, defaults) {
   fill("chat", draft.llm.model, name => { next.llm.model = name })
   fill("translation", draft.translation && draft.translation.model, name => { next.translation = { model: name } })
   fill("review", draft.reviewer && draft.reviewer.model, name => { next.reviewer = Object.assign({ enabled: false }, next.reviewer, { model: name }) })
+  fill("cleanup", draft.stt.cleanup && draft.stt.cleanup.model, name => {
+    next.stt.cleanup = Object.assign({ mode: "llm" }, next.stt.cleanup, { model: name })
+  })
   return { draft: next, automatic: automatic }
 }
 
 // What the model `name` of `draft` is the default for, as the daemon picks
 // it: [{use, inherited}], `use` "chat", "translation", "review" (the
-// reviewer's model, on or off) or "transcription"; translation `inherited`
-// when no translation default is set and it follows the chat one.
+// reviewer's model, on or off), "cleanup" (while it is on) or
+// "transcription"; translation `inherited` when no translation default is set
+// and it follows the chat one.
 function defaults(draft, name) {
   const found = []
   const is = use => !!name && answering(draft, use, "", null).name === name
@@ -111,14 +118,16 @@ function defaults(draft, name) {
     found.push({ use: "translation", inherited: !answering(draft, "translation", "", null).own })
   if (!!name && !!draft.reviewer && draft.reviewer.model === name)
     found.push({ use: "review", inherited: false })
+  if (!!name && !!draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && draft.stt.cleanup.model === name)
+    found.push({ use: "cleanup", inherited: false })
   if (is("transcription"))
     found.push({ use: "transcription", inherited: false })
   return found
 }
 
 // Make the model `name` the draft `d`'s default for `use`: "chat",
-// "translation", "review" (the reviewer's model; on or off stays) or
-// "transcription".
+// "translation", "review" (the reviewer's model; on or off stays), "cleanup"
+// (turning it on) or "transcription".
 function makeDefault(d, use, name) {
   if (use === "chat")
     d.llm.model = name
@@ -126,6 +135,8 @@ function makeDefault(d, use, name) {
     d.stt.model = name
   else if (use === "review")
     d.reviewer = Object.assign({ enabled: false }, d.reviewer, { model: name })
+  else if (use === "cleanup")
+    d.stt.cleanup = Object.assign({ mode: "llm", timeout_ms: 1500 }, d.stt.cleanup, { model: name })
   else
     d.translation = Object.assign({}, d.translation, { model: name })
 }
@@ -147,6 +158,7 @@ function rename(d, index, text, from) {
   if (d.stt.model === from) d.stt.model = name
   if (d.reviewer && d.reviewer.model === from) d.reviewer.model = name
   if (d.translation && d.translation.model === from) d.translation.model = name
+  if (d.stt.cleanup && d.stt.cleanup.model === from) d.stt.cleanup.model = name
   d.actions.forEach(action => { if (action.model === from) action.model = name })
   return name
 }
@@ -223,6 +235,8 @@ function users(draft, name) {
     found.push({ role: "translation" })
   if (chat && draft.reviewer && draft.reviewer.model === name)
     found.push({ role: "reviewer" })
+  if (chat && draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && answers("cleanup", ""))
+    found.push({ role: "cleanup" })
   draft.actions.forEach(action => { if (action.model === name) found.push({ role: "skill", action: action.name }) })
   const uses = chat ? ["chat", "translation"] : ["transcription"]
   draft.kinds.forEach(kind => {
@@ -306,6 +320,11 @@ function normalised(d) {
     next.translation.model = trim(next.translation.model)
   if (next.reviewer)
     next.reviewer.model = trim(next.reviewer.model)
+  if (next.stt.cleanup) {
+    next.stt.cleanup.mode = next.stt.cleanup.mode === "llm" ? "llm" : "off"
+    next.stt.cleanup.model = trim(next.stt.cleanup.model || "")
+    next.stt.cleanup.timeout_ms = Math.min(30000, Math.max(100, Number(next.stt.cleanup.timeout_ms) || 1500))
+  }
   next.contexts = (next.contexts || []).map(slot => Object.assign(slot, { name: trim(slot.name) }))
   next.models.forEach(model => {
     for (const field of ["kinds", "translates"]) {
@@ -331,6 +350,8 @@ function removeModel(d, index) {
   }
   if (d.translation && d.translation.model === name)
     delete d.translation.model
+  if (d.stt.cleanup && d.stt.cleanup.model === name)
+    d.stt.cleanup.model = ""
   d.actions.forEach(action => { if (action.model === name) delete action.model })
 }
 
@@ -424,6 +445,14 @@ function problems(d) {
   replacement.missing.forEach(i => add("stt.replacements." + i, "settings.invalid_replacements"))
   if (replacement.repeated)
     add("stt.replacements", "settings.invalid_replacements")
+  if (d.stt.cleanup) {
+    const timeout = Number(d.stt.cleanup.timeout_ms)
+    if (!(timeout >= 100 && timeout <= 30000))
+      add("stt.cleanup.timeout_ms", "settings.invalid_cleanup")
+    const model = (d.stt.cleanup.model || "").trim()
+    if (model && !typed("chat").includes(model))
+      add("stt.cleanup.model", "settings.invalid_cleanup")
+  }
   // A default may name no model, as before any is registered; one it names is registered.
   if (d.stt.model.trim() && !typed("transcription").includes(d.stt.model.trim()))
     add("stt.model", "settings.invalid_transcriber")

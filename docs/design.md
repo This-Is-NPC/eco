@@ -181,6 +181,7 @@ composition happens in `src/session.rs` from `config.toml`. The crate forbids
 | `AudioDevices` | PipeWire (`pw-dump`, `pw-record`, echo cancellation through `pw-cli`); on Windows and macOS WASAPI or Core Audio through `cpal`, without echo cancellation | A platform seam (§15): it lists the devices, builds an `AudioSource` for one, and runs echo cancellation on a microphone. Tests compose inputs with a fake. |
 | `STT` | Deepgram (streaming), ElevenLabs Scribe (streaming), OpenAI-compatible transcription (`/v1/audio/transcriptions`: LAN whisper.cpp server, Groq, OpenAI) | There is no common real-time STT standard: each protocol needs its own adapter. |
 | `LLM` | a single OpenAI-compatible adapter | Covers OpenRouter, OpenAI, Groq, Ollama, llama.cpp — switching = `base_url` + key + model. |
+| `TranscriptCleaner` | the LLM cleaner, a chat model through the LLM adapter | A kept line is cleaned after it is shown; a test replaces the cleaner with a fake to pin the vetoes, the deadline and failing open without a provider. |
 | `EventSink` | Unix socket (overlay), text on stdout | stdout is written only when it is a terminal (`mise run start`); under the user service it is the journal, which never gets transcript, note or answer text. |
 | `TranscriptStore` | file in `~/.local/share/eco/`, null (`--no-save`) | |
 | `WindowControl` | Hyprland (`hyprctl dispatch`, its event socket); on Windows the windows themselves, told by events on the socket (`HostWindows`) | A platform seam (§15): it focuses a window process's window and leaves its windows out of screen sharing, both by pid. Tests open windows with a fake. |
@@ -475,6 +476,26 @@ eco/
   one matches, the first rule that does is applied, and scanning goes on after
   what it wrote, so rules never cascade or loop. A saved config applies them at
   once.
+- **Cleanup:** `[stt.cleanup]` with `mode = "llm"` has a chat model clean each
+  finalized line after it is kept and shown, so capture and the transcript
+  never wait for it: fillers, stutters, false starts and spoken
+  self-corrections go, punctuation and capitalization are fixed, in the
+  language the line was said in. The model is `model`, or the first usable chat
+  model when it is empty; one line takes at most `timeout_ms` (default 1500,
+  100 to 30000). The cleaned line is checked against permanent vetoes before
+  it replaces the line (a `TranscriptCleaner` port, in `src/ports.rs`): a
+  candidate that is empty, much longer than the line, or that opens with a
+  preamble is refused; so is one that loses a negation (`not`, `n't`, `no`,
+  `never`, `without`, `neither`, `nor`, `não`, `nunca`, `jamais`, `sem`, `nem`,
+  `ない`, `ません`, `ず`), a number, a URL, email, file path, command-line flag or
+  code identifier, or one of the protected terms the line held: `[stt]
+  vocabulary`, the names of the people, and what replacements write. A refused
+  line, a failed request or a timeout leaves the line untouched and is not
+  shown as an error; a translated line is translated after it is cleaned. The
+  cleaned text is an `edited` record appended to the session log, like a user's
+  correction, so the original line stays in the log. At most two lines are
+  cleaned at once, and ending the session or saving the config cancels those
+  still waiting. `mode = "off"` (the default) cleans nothing.
 - **Transcribers:** each input is captured once, into a hub; a transcriber
   reads it for one model in one language — the model of a session's kind, in
   the session's language — and every recording session listening with the same
@@ -1015,6 +1036,11 @@ from = "Kubernets"                          # as transcription often hears it
 to = "Kubernetes"                           # what it is written as
 # case_sensitive = false                    # default: any case matches
 # whole_word = true                         # default: never inside a longer word
+
+[stt.cleanup]                               # optional: tidies kept lines afterwards
+mode = "off"                                # "off", or "llm": a chat model cleans each line
+# model = "gemini"                          # a chat model; the default chat model when absent
+# timeout_ms = 1500                         # per line, 100 to 30000; a slower line is kept as it was
 
 [llm]
 model = "gemini"                            # the assistant: a registered model's name

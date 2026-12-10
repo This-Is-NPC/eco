@@ -300,6 +300,13 @@ with it in every kind.
 **No fallback.** If a model is down, what uses it says so; eco never quietly
 answers with another one.
 
+**Cleanup uses a chat model too.** In **Languages**, CLEANUP turns it on and
+picks its model (the chat default when none is picked) and how long a line may
+take. It tidies each kept line after it is shown: fillers and stutters go,
+punctuation is fixed, and nothing said is lost. It never translates or answers,
+and a line that loses a number, a negation, a name, code or one of your
+vocabulary terms is left exactly as transcription wrote it.
+
 ## 5. Check it
 
 Ask any session a question from a terminal:
@@ -330,6 +337,11 @@ model = "deepgram"                     # the default transcription model
 [[stt.replacements]]                  # rewrites finalized lines, in order
 from = "Kubernets"                    # as transcription often hears it
 to = "Kubernetes"                     # what it is written as
+
+[stt.cleanup]                         # optional: tidies kept lines afterwards
+mode = "llm"                          # "off" (default) or "llm"
+model = "gemini"                      # a chat model; the chat default when absent
+timeout_ms = 1500                     # per line, 100 to 30000
 
 [llm]
 model = "gemini"                       # the default assistant

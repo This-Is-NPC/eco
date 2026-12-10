@@ -15,6 +15,7 @@ use tokio::sync::{OnceCell, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::adapters::audio_file::WavFileSource;
+use crate::adapters::cleanup_llm::LlmTranscriptCleaner;
 use crate::adapters::control_socket::{Address, Clients, ControlSocket, Greeting};
 use crate::adapters::credentials::{self, CredentialError};
 use crate::adapters::diarizer_process::{self, Backlog, Diarized, Regions};
@@ -33,7 +34,9 @@ use crate::adapters::terminal::{Terminal, terminal};
 use crate::adapters::vad_silero::{SileroModel, SileroVad};
 use crate::adapters::webvtt;
 use crate::config::{self, Config, ConfigError, Key, ModelType, Resolved, SecretConfig};
-use crate::domain::assistant::{Assistant, ContextSlot, Emit, Model, Reviewer, Setup, Translating};
+use crate::domain::assistant::{
+    Assistant, Cleanup, ContextSlot, Emit, Model, Reviewer, Setup, Translating,
+};
 use crate::domain::call_detect;
 use crate::domain::channel::{
     Captured, CapturedStream, Listeners, Reopen, Transcriber, Trouble, Utterance, capture_channel,
@@ -501,6 +504,19 @@ const NO_TRANSCRIPTION_MODEL: &str = "no transcription model is chosen";
 /// has named, once each.
 fn keyterms(config: &Config, assistant: &Assistant) -> Vec<String> {
     vocabulary::merged(&config.stt.vocabulary, &assistant.person_names())
+}
+
+/// Terms a cleaned line may never lose: the glossary, the people's names and
+/// what replacements write.
+fn protected_terms(config: &Config, assistant: &Assistant) -> Vec<String> {
+    let names = keyterms(config, assistant);
+    let targets: Vec<String> = config
+        .stt
+        .replacements
+        .iter()
+        .map(|rule| rule.to.clone())
+        .collect();
+    vocabulary::merged(&names, &targets)
 }
 
 /// The model `listening` names, built in its language, biased toward `vocabulary`.
@@ -1092,7 +1108,8 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
                 .filter_map(|kind| config.translator(kind))
                 .map(|model| &model.name),
         )
-        .chain(config.translator("").map(|model| &model.name));
+        .chain(config.translator("").map(|model| &model.name))
+        .chain(config.stt.cleanup.on().then_some(&config.stt.cleanup.model));
     let mut models: HashMap<String, Model> = HashMap::new();
     for name in used {
         let Some(registered) = config
@@ -1167,6 +1184,11 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
     // user chose no model for, which took the first usable one.
     let mut default_route = route(None);
     default_route["review"] = json!(config.reviewer.as_ref().map_or("", |r| &r.model));
+    default_route["cleanup"] = json!(if config.stt.cleanup.on() {
+        config.stt.cleanup.model.as_str()
+    } else {
+        ""
+    });
     default_route["automatic"] = json!(automatic);
     let reviewer = reviewer.and_then(|on| {
         Some(Reviewer {
@@ -1221,6 +1243,23 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
             })
             .collect(),
     };
+    // What cleans each kept line, when the user turned it on and its model is had.
+    let cleanup = if config.stt.cleanup.on() {
+        models.get(&config.stt.cleanup.model).map(|model| {
+            let timeout = Duration::from_millis(config.stt.cleanup.timeout_ms);
+            Cleanup {
+                cleaner: Arc::new(LlmTranscriptCleaner::new(
+                    Arc::clone(&model.llm),
+                    model.id.clone(),
+                    timeout,
+                )),
+                timeout,
+                protected: protected_terms(&config, &assistant).into(),
+            }
+        })
+    } else {
+        None
+    };
     let setup = Arc::new(Setup {
         model,
         models,
@@ -1248,6 +1287,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         kinds: config.kinds.clone(),
         drop_echoes: config.audio.drop_echoes,
         replacements: config.stt.replacement_rules(),
+        cleanup,
         ui_language: config.ui_language.clone(),
         appearance: serde_json::to_value(&config.appearance).expect("appearance serializes"),
         transcription: kind_transcribers.clone(),
@@ -5984,6 +6024,27 @@ esac"#;
         assert!(asked.contains("keyterm=ana"), "{asked}");
     }
 
+    #[test]
+    fn protected_terms_join_the_glossary_people_and_replacement_targets() {
+        let config = Config::from_value(json!({
+            "stt": {
+                "vocabulary": ["Kubernetes"],
+                "replacements": [
+                    {"from": "Kubernets", "to": "Kubernetes"},
+                    {"from": "sao", "to": "São Paulo"},
+                ],
+            },
+        }))
+        .unwrap();
+        let (emit, _) = recorder();
+        let dir = tempfile::tempdir().unwrap();
+        let assistant = assistant(&emit, dir.path());
+        assert_eq!(
+            protected_terms(&config, &assistant),
+            ["Kubernetes", "São Paulo"]
+        );
+    }
+
     #[tokio::test]
     async fn the_setup_tells_each_part_that_cannot_be_had_and_the_rest_works() {
         let mut raw = raw();
@@ -6137,6 +6198,31 @@ esac"#;
         assert_eq!(written.stt.model, "");
         let text = std::fs::read_to_string(&d.session.config_path).unwrap();
         assert!(!text.contains("reviewer"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_left_unnamed_takes_the_chat_default_and_is_routed() {
+        let mut value = raw();
+        value["stt"]["cleanup"] = json!({"mode": "llm"});
+        let mut d = daemon(value);
+        let snapshot = d.configured().await;
+        assert_eq!(snapshot["default_models"]["cleanup"], "m");
+        assert!(
+            snapshot["default_models"]["automatic"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cleanup"))
+        );
+        // Off, it names no model and writes nothing.
+        let mut d = daemon(raw());
+        let snapshot = d.configured().await;
+        assert_eq!(snapshot["default_models"]["cleanup"], "");
+        assert!(
+            !snapshot["default_models"]["automatic"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cleanup"))
+        );
     }
 
     #[tokio::test]

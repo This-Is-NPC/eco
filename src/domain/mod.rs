@@ -6,6 +6,7 @@ pub mod assistant;
 pub mod billing;
 pub mod call_detect;
 pub mod channel;
+pub mod cleanup_safety;
 pub mod diarization;
 pub mod echo;
 pub mod events;
