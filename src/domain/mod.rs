@@ -12,6 +12,7 @@ pub mod hub;
 pub mod index;
 pub mod linkage;
 pub mod loudness;
+pub mod markdown;
 pub mod notifications;
 pub mod people;
 pub mod prompts;

@@ -1026,8 +1026,9 @@ one speaker or one line; `eco assign <id> all` does the whole session.
 named live speakers of older sessions to people. The window has no button for
 it.
 
-**A transcript as a file.** COPY VTT puts the WebVTT on the clipboard;
-`eco export <id> > session.vtt` writes it.
+**A transcript as a file.** COPY VTT puts the WebVTT on the clipboard and
+COPY MARKDOWN the whole session as Markdown; `eco export <id> > session.vtt`
+writes it, or `--format md` for the Markdown.
 
 **The daemon itself.** Starting and stopping are `eco start` and `eco stop`;
 restarting is `eco restart`, or RESTART under Settings › General › UPDATES.

@@ -2033,6 +2033,34 @@ impl Session {
         }
     }
 
+    /// What a `session.export` asks for: `{"id","format"}` with the format
+    /// `vtt` when it names none, or a bare session id, WebVTT. `None` when an
+    /// unknown format was asked for, already reported.
+    fn export_request(&self, payload: &str) -> Option<(String, String)> {
+        let payload = payload.trim();
+        if !payload.starts_with('{') {
+            return Some((payload.to_string(), "vtt".to_string()));
+        }
+        let [id] = self.fields(payload, ["id"])?;
+        let request: Value = serde_json::from_str(payload).ok()?;
+        let format = match request.get("format") {
+            None | Some(Value::Null) => "vtt".to_string(),
+            Some(Value::String(format)) => format.trim().to_lowercase(),
+            Some(other) => other.to_string(),
+        };
+        match format.as_str() {
+            "vtt" | "md" => Some((id, format)),
+            _ => {
+                (self.emit)(error(
+                    "export.unknown_format",
+                    format!("export: unknown format {format:?}, only vtt or md"),
+                    json!({"format": format}),
+                ));
+                None
+            }
+        }
+    }
+
     /// Import a file into a new session: `{"path"}`, and optionally `"title"` (the
     /// file's name), `"kind"` (the first), `"language"` (the current one),
     /// `"participant"` (the user) and `"started_at"`, seconds since the epoch (when
@@ -2249,19 +2277,26 @@ impl Session {
             }
             ("session.end", id) => self.assistant.end(id.map(str::trim)),
             ("session.import", Some(payload)) => self.import(payload),
-            ("session.export", Some(id)) => {
-                let id = id.trim();
-                emit(match self.assistant.transcript(id) {
-                    Some(lines) => {
-                        let text = webvtt::write(&webvtt::cues(&lines));
-                        json!({"type": "session_export", "id": id, "format": "vtt", "text": text})
-                    }
-                    None => error(
-                        "session.not_found",
-                        format!("no session {id:?}"),
-                        json!({"id": id}),
-                    ),
-                });
+            ("session.export", Some(payload)) => {
+                if let Some((id, format)) = self.export_request(payload) {
+                    let text = match format.as_str() {
+                        "md" => self.assistant.markdown(&id),
+                        _ => self
+                            .assistant
+                            .transcript(&id)
+                            .map(|lines| webvtt::write(&webvtt::cues(&lines))),
+                    };
+                    emit(match text {
+                        Some(text) => {
+                            json!({"type": "session_export", "id": id, "format": format, "text": text})
+                        }
+                        None => error(
+                            "session.not_found",
+                            format!("no session {id:?}"),
+                            json!({"id": id}),
+                        ),
+                    });
+                }
             }
             ("import.cancel", None) => {
                 stop(self.importing.take()).await;
@@ -4494,11 +4529,47 @@ esac"#;
             (
                 format!("session.export {id}"),
                 vec!["session_export"],
-                "/0/text",
-                json!("WEBVTT\n"),
+                "/0/format",
+                json!("vtt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": "vtt"}}"#),
+                vec!["session_export"],
+                "/0/format",
+                json!("vtt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}"}}"#),
+                vec!["session_export"],
+                "/0/format",
+                json!("vtt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": "md"}}"#),
+                vec!["session_export"],
+                "/0/format",
+                json!("md"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": "srt"}}"#),
+                vec!["export.unknown_format"],
+                "/0/params/format",
+                json!("srt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": 5}}"#),
+                vec!["export.unknown_format"],
+                "/0/params/format",
+                json!("5"),
             ),
             (
                 "session.export nope".into(),
+                vec!["session.not_found"],
+                "/0/params/id",
+                json!("nope"),
+            ),
+            (
+                r#"session.export {"id": "nope", "format": "md"}"#.into(),
                 vec!["session.not_found"],
                 "/0/params/id",
                 json!("nope"),
@@ -5047,8 +5118,30 @@ esac"#;
         d.until(|event| event["type"] == "import_done").await;
         let id = session["id"].as_str().unwrap();
         let events = d.line(&format!("session.export {id}")).await;
-        let text = events[0]["text"].as_str().unwrap();
-        assert!(text.contains("Bom dia a todos"), "{text}");
+        assert_eq!(
+            (&events[0]["format"], &events[0]["id"]),
+            (&json!("vtt"), &json!(id))
+        );
+        let vtt = events[0]["text"].as_str().unwrap();
+        assert!(vtt.starts_with("WEBVTT\n"), "{vtt}");
+        assert!(vtt.contains("Bom dia a todos"), "{vtt}");
+        // The JSON form asks for the same document, or the session as Markdown.
+        let events = d
+            .line(&format!(
+                r#"session.export {{"id": "{id}", "format": "vtt"}}"#
+            ))
+            .await;
+        assert_eq!(events[0]["text"], json!(vtt));
+        let events = d
+            .line(&format!(
+                r#"session.export {{"id": "{id}", "format": "md"}}"#
+            ))
+            .await;
+        let markdown = events[0]["text"].as_str().unwrap();
+        assert!(markdown.starts_with("# retro\n"), "{markdown}");
+        assert!(markdown.contains("- **Kind:** meeting\n"), "{markdown}");
+        assert!(markdown.contains("## Transcript\n"), "{markdown}");
+        assert!(markdown.contains("Ana: Bom dia a todos"), "{markdown}");
     }
 
     #[tokio::test]

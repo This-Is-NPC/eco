@@ -746,12 +746,18 @@ matches them; `eco sessions --tag` filters by one, combined with `--kind`,
 
 ### 7.6 Export
 
-A session's transcript as WebVTT — one cue per line, the speaker in a
-`<v Name>` span, times from the session's start. Lines keep only their start,
-so a cue ends at the next line or after its words (0.35 s each, 1–10 s);
-importing the export gives the same lines, speakers and starts back. From the
-CLI (`eco export <id> > session.vtt`) or the session's detail (COPY VTT in its ⋯
-menu, to the clipboard).
+A session's document, in two formats. WebVTT is its transcript: one cue per
+line, the speaker in a `<v Name>` span, times from the session's start. Lines
+keep only their start, so a cue ends at the next line or after its words
+(0.35 s each, 1–10 s); importing the export gives the same lines, speakers and
+starts back. Markdown is the whole session as it reads now: its title and
+details (kind, start, language, tags, attendees, speakers), the lines with
+their speakers and times from the start, the user's notes, and the answers
+kept, each with its action and prompt. Lines corrected, merged or split, and
+answers removed, read as they are now. From the CLI
+(`eco export <id> > session.vtt` or
+`eco export <id> --format md > session.md`) or the session's detail (COPY VTT
+and COPY MARKDOWN, to the clipboard).
 
 ### 7.7 Import
 
@@ -1603,8 +1609,11 @@ name in any case), `person.rename <json>` (`{"id","name"}`),
 and `session.note <json>` (`{"id","text"}`)
 (ask or note any session, open or stored; `ask`, `action` and `note` go to the
 open one),
-`session.export <id>` (the transcript as WebVTT:
-`{"type":"session_export","id","format":"vtt","text"}`),
+`session.export <id>` or `session.export <json>` (`{"id","format"}`, the format
+`vtt` when it is left out: `vtt` for the transcript as WebVTT, `md` for the
+whole session as Markdown; the answer
+`{"type":"session_export","id","format","text"}`, `export.unknown_format` for
+another format),
 `overlay.open` (open the app: another window on a live session no window
 shows, else the newest window brought forward, else a window; then
 `overlay_status`, with `"raised": true` when an open window was brought

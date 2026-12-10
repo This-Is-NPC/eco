@@ -998,29 +998,54 @@ impl Assistant {
         self.people();
     }
 
-    /// A session's speech — open, loaded or stored — as (seconds from its start,
-    /// who, text), in order.
-    pub fn transcript(&self, session_id: &str) -> Option<Vec<(f64, String, String)>> {
-        let lines = |session: &Session| {
-            let speech = session.timeline.iter().filter_map(|entry| match entry {
-                Entry::Speech(s) => {
-                    let name = session.name_of(&s.who).to_string();
-                    Some((s.at - session.started_at, name, s.text.clone()))
-                }
-                Entry::Note(_) | Entry::Suggestion(_) => None,
-            });
-            speech.collect()
-        };
+    /// Read the session `session_id` — open, loaded or stored — with `read`;
+    /// `None` when there is no such session.
+    fn read_session<R>(&self, session_id: &str, read: impl FnOnce(&Session) -> R) -> Option<R> {
         {
             let state = self.state();
             if let Some(session) = state.loaded.get(session_id) {
-                return Some(lines(session));
+                return Some(read(session));
             }
         }
         let records = self.inner.log.read(session_id)?;
-        Session::restore(&records, Box::new(|_| {}))
-            .ok()
-            .map(|session| lines(&session))
+        let session = Session::restore(&records, Box::new(|_| {})).ok()?;
+        Some(read(&session))
+    }
+
+    /// A session's speech as (seconds from its start, who, text), in order.
+    fn transcript_lines(session: &Session) -> Vec<(f64, String, String)> {
+        session
+            .timeline
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Speech(speech) => Some((
+                    speech.at - session.started_at,
+                    session.name_of(&speech.who).to_string(),
+                    speech.text.clone(),
+                )),
+                Entry::Note(_) | Entry::Suggestion(_) => None,
+            })
+            .collect()
+    }
+
+    /// A session's speech, as (seconds from its start, who, text), in order.
+    pub fn transcript(&self, session_id: &str) -> Option<Vec<(f64, String, String)>> {
+        self.read_session(session_id, Self::transcript_lines)
+    }
+
+    /// A session's whole export as Markdown: what it is, then its lines, notes
+    /// and kept answers as they read now. `None` when there is no such session.
+    pub fn markdown(&self, session_id: &str) -> Option<String> {
+        let people = self.inner.people.people();
+        let person_name = |id: &str| {
+            people
+                .iter()
+                .find(|person| person.id == id)
+                .map(|person| person.name.clone())
+        };
+        self.read_session(session_id, |session| {
+            crate::domain::markdown::session(session, person_name)
+        })
     }
 
     /// Apply `change` to a session — the open one, the one read back, or a stored

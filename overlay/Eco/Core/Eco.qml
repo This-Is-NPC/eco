@@ -502,14 +502,20 @@ Singleton {
     Host.copy(text)
     tell([[notice || "status.copied"]], false)
   }
-  // The session whose WebVTT the overlay asked for: exports others request are
-  // not copied.
+  // The session and format the overlay asked to export: exports others request
+  // are not copied.
   property string exporting: ""
+  property string exportingFormat: "vtt"
   // The local path a file: URL names, as file dialogs and drops give them.
   function localPath(url) { return Host.localPath(url) }
   // The files a context can be read from, for a file dialog.
   function textFileFilters() { return [I18n.t("files.text") + " (*.md *.txt)", I18n.t("import.any") + " (*)"] }
-  function copyTranscript(id) { exporting = id; send("session.export " + id) }
+  // exportSession copies a session's document, WebVTT or Markdown, as the daemon exports it.
+  function exportSession(id, format) {
+    exporting = id
+    exportingFormat = format
+    send("session.export " + JSON.stringify({ id: id, format: format }))
+  }
   function openHistory() {
     go("history")
     send("sessions")
@@ -851,7 +857,7 @@ Singleton {
   }
 
   // The notices that tell of something done.
-  readonly property var successes: ["status.saved", "status.copied", "status.transcript_copied", "status.imported",
+  readonly property var successes: ["status.saved", "status.copied", "status.transcript_copied", "status.markdown_copied", "status.imported",
     "status.session_deleted", "update.stage.done"]
 
   // post adds a notice of `kind` with `parts`; `marks` sets its topic, live
@@ -1214,9 +1220,10 @@ Singleton {
         send("sessions")
       break
     case "session_export":
-      if (event.id === exporting) {
+      if (event.id === exporting && event.format === exportingFormat) {
         exporting = ""
-        copy(event.text, "status.transcript_copied")
+        copy(event.text, exportingFormat === "md" ? "status.markdown_copied" : "status.transcript_copied")
+        exportingFormat = "vtt"
       }
       break
     case "speaker_renamed": {

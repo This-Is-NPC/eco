@@ -59,8 +59,8 @@ skill in the same commit, so the two never disagree.
 
 Every command prints one JSON object on one line — `{"ok":true,"data":…}`, or
 `{"ok":false,"code":…,"message":…}` with exit code 1 — so an agent checks `ok`
-and never parses prose. `eco export` is the one exception: it prints the WebVTT
-itself.
+and never parses prose. `eco export` is the one exception: it prints the
+document itself, WebVTT or Markdown with `--format md`.
 
 **Find the session** by what was said in it:
 

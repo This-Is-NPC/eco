@@ -95,7 +95,13 @@ ScrollPage {
         dense: true
         icon: "copy"
         text: I18n.t("detail.copy_vtt")
-        onClicked: Eco.copyTranscript(page.session.id)
+        onClicked: Eco.exportSession(page.session.id, "vtt")
+      }
+      TraceButton {
+        dense: true
+        icon: "copy"
+        text: I18n.t("detail.copy_md")
+        onClicked: Eco.exportSession(page.session.id, "md")
       }
       TraceButton {
         dense: true

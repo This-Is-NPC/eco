@@ -60,9 +60,12 @@ pub enum Request {
         id: String,
         text: String,
     },
-    /// The session's transcript as WebVTT.
+    /// The session's document: its transcript as WebVTT, or the whole session
+    /// as Markdown.
     Export {
         id: String,
+        /// `vtt` or `md`.
+        format: String,
     },
     Import {
         path: PathBuf,
@@ -488,7 +491,7 @@ impl Client {
             Request::Send { id, answer } => self.send_hook(&id, &answer).await,
             Request::Translate { id, language } => self.translate(&id, &language).await,
             Request::Note { id, text } => self.note(&id, &text).await,
-            Request::Export { id } => self.export(&id).await,
+            Request::Export { id, format } => self.export(&id, &format).await,
             Request::Speaker { id, label, who } => self.speaker(&id, &label, who).await,
             Request::AssignLine {
                 id,
@@ -1002,14 +1005,15 @@ impl Client {
         .await
     }
 
-    /// A session's transcript as a WebVTT document.
-    async fn export(&mut self, id: &str) -> Result<Value, Failure> {
-        self.send(&format!("session.export {id}")).await?;
+    /// A session's document, in `format`: WebVTT or Markdown.
+    async fn export(&mut self, id: &str, format: &str) -> Result<Value, Failure> {
+        let export = json!({"id": id, "format": format});
+        self.send(&format!("session.export {export}")).await?;
         self.until(|event| {
-            if event["type"] == "session_export" && event["id"] == id {
+            if event["type"] == "session_export" && event["id"] == id && event["format"] == format {
                 return Some(Ok(event["text"].clone()));
             }
-            failure_in(event, &["session.not_found"]).map(Err)
+            failure_in(event, &["session.not_found", "export."]).map(Err)
         })
         .await
     }
@@ -1606,12 +1610,40 @@ mod tests {
 
     #[tokio::test]
     async fn an_export_is_the_document() {
-        let other = json!({"type": "session_export", "id": "other", "format": "vtt", "text": "no"});
+        let other = json!({"type": "session_export", "id": "other", "format": "md", "text": "no"});
         let ours =
             json!({"type": "session_export", "id": "n1", "format": "vtt", "text": "WEBVTT\n"});
-        let mut client = talking_to("session.export n1", vec![other, ours]);
-        let request = Request::Export { id: "n1".into() };
+        let mut client = talking_to(
+            r#"session.export {"id":"n1","format":"vtt"}"#,
+            vec![other, ours],
+        );
+        let request = Request::Export {
+            id: "n1".into(),
+            format: "vtt".into(),
+        };
         assert_eq!(client.handle(request).await.unwrap(), json!("WEBVTT\n"));
+
+        let ours = json!({"type": "session_export", "id": "n1", "format": "md", "text": "# n1\n"});
+        let mut client = talking_to(r#"session.export {"id":"n1","format":"md"}"#, vec![ours]);
+        let request = Request::Export {
+            id: "n1".into(),
+            format: "md".into(),
+        };
+        assert_eq!(client.handle(request).await.unwrap(), json!("# n1\n"));
+
+        let refused = refusal("export.unknown_format");
+        let mut client = talking_to(
+            r#"session.export {"id":"n1","format":"srt"}"#,
+            vec![refused],
+        );
+        let request = Request::Export {
+            id: "n1".into(),
+            format: "srt".into(),
+        };
+        assert_eq!(
+            client.handle(request).await.unwrap_err().code,
+            "export.unknown_format"
+        );
     }
 
     /// A fake daemon that answers `session.show` with these speakers, then each
@@ -1927,9 +1959,24 @@ mod tests {
         };
         assert_eq!(run(&socket, request).await, 0);
 
-        let vtt = json!({"type": "session_export", "id": "n1", "text": "WEBVTT\n"});
-        let (_directory, socket) = listening(vec![("session.export n1", vec![vtt])]).await;
-        assert_eq!(run(&socket, Request::Export { id: "n1".into() }).await, 0);
+        let vtt =
+            json!({"type": "session_export", "id": "n1", "format": "vtt", "text": "WEBVTT\n"});
+        let (_directory, socket) = listening(vec![(
+            r#"session.export {"id":"n1","format":"vtt"}"#,
+            vec![vtt],
+        )])
+        .await;
+        assert_eq!(
+            run(
+                &socket,
+                Request::Export {
+                    id: "n1".into(),
+                    format: "vtt".into()
+                }
+            )
+            .await,
+            0
+        );
     }
 
     #[tokio::test]
