@@ -451,6 +451,20 @@ eco/
   `language` record), changing only that session's transcriber; the config
   window edits the list and the default. The LAN server runs with `-l auto` so
   each request decides.
+- **Vocabulary:** `[stt] vocabulary` is the user's glossary of words and names
+  transcription should get right, and the names in the people registry follow
+  it. They are trimmed, empties and repeats (compared without case) are
+  dropped, and the first spelling is kept. Every request carries them, live or
+  imported. Each provider takes only what it can hold, so a long list never
+  fails a request: Deepgram takes repeated `keyterm` query parameters on
+  Nova-3 only (Nova-2 and older have no keyterm prompting, and Deepgram refuses
+  a request over its 100-term, 500-token limit), at most 100 terms of 50
+  characters and 400 characters together; Scribe takes repeated `keyterms`
+  parameters, at most 50 terms of 20 characters and 400 characters together;
+  the OpenAI-compatible adapter sends a `prompt` of the terms joined by commas,
+  under 800 bytes, well inside whisper's 224-token prompt. The terms are never
+  logged. A saved config restarts the pipeline, so a changed glossary takes
+  effect at once; a person named mid-session is heard from the next pipeline on.
 - **Transcribers:** each input is captured once, into a hub; a transcriber
   reads it for one model in one language — the model of a session's kind, in
   the session's language — and every recording session listening with the same
@@ -978,6 +992,7 @@ rules = """
 model = "deepgram"                          # the transcription model sessions use by default
 language = "pt"                             # one of `languages`
 languages = ["auto", "pt", "en", "es", "ja"] # offered by the overlay's dropdown
+vocabulary = ["Kubernetes", "São Paulo"]     # words and names to transcribe right; people's names are added
 
 [llm]
 model = "gemini"                            # the assistant: a registered model's name

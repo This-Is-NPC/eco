@@ -270,6 +270,7 @@ function normalised(d) {
   next.participants.forEach(person => person.name = trim(person.name))
   next.kinds = next.kinds.map(trim)
   next.stt.languages = next.stt.languages.map(code => code.trim().toLowerCase())
+  next.stt.vocabulary = (next.stt.vocabulary || []).map(term => term.trim()).filter(term => term)
   next.actions.forEach(action => {
     action.name = trim(action.name)
     if (action.model)
@@ -392,6 +393,9 @@ function problems(d) {
   if (!languages.length || languages.some(code => code !== "auto" && !/^[a-z]{2,3}$/.test(code))
       || new Set(languages).size !== languages.length || !languages.includes(d.stt.language))
     add("stt.languages", "settings.invalid_languages")
+  const vocabulary = (d.stt.vocabulary || []).map(term => term.trim())
+  if (vocabulary.some(term => !term) || new Set(vocabulary.map(term => term.toLowerCase())).size !== vocabulary.length)
+    add("stt.vocabulary", "settings.invalid_vocabulary")
   // A default may name no model, as before any is registered; one it names is registered.
   if (d.stt.model.trim() && !typed("transcription").includes(d.stt.model.trim()))
     add("stt.model", "settings.invalid_transcriber")

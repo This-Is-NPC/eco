@@ -9,7 +9,9 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::adapters::query;
 use crate::adapters::websocket::{self, Protocol, Reading};
+use crate::domain::vocabulary;
 use crate::ports::{
     Frame, Heard, Phrase, SAMPLE_RATE, StreamingSpeechToText, TranscriptionError, Word,
 };
@@ -17,20 +19,35 @@ use crate::ports::{
 /// The models Scribe streams with.
 pub const MODELS: [&str; 1] = ["scribe_v2_realtime"];
 
+/// Scribe realtime takes at most 50 keyterms of 20 characters and bounds their
+/// characters together too; these stay well under every bound so a long
+/// glossary never fails a connection.
+const MAX_KEYTERMS: usize = 50;
+const MAX_KEYTERM_CHARS: usize = 20;
+const MAX_KEYTERM_TOTAL: usize = 400;
+
 pub struct ElevenLabsTranscriber {
     base_url: String,
     model: String,
     /// `None` lets Scribe detect the language ("auto").
     language: Option<String>,
+    vocabulary: Vec<String>,
     key: Option<String>,
 }
 
 impl ElevenLabsTranscriber {
-    pub fn new(base_url: &str, model: &str, language: &str, key: Option<String>) -> Self {
+    pub fn new(
+        base_url: &str,
+        model: &str,
+        language: &str,
+        vocabulary: Vec<String>,
+        key: Option<String>,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             model: model.into(),
             language: (language != "auto").then(|| language.into()),
+            vocabulary,
             key,
         }
     }
@@ -41,11 +58,21 @@ impl ElevenLabsTranscriber {
             .as_ref()
             .map(|code| format!("&language_code={code}"))
             .unwrap_or_default();
-        format!(
+        let mut url = format!(
             "{}?model_id={}&audio_format=pcm_{SAMPLE_RATE}&commit_strategy=vad\
              &vad_silence_threshold_secs=0.6&include_timestamps=true{language}",
             self.base_url, self.model
-        )
+        );
+        for term in vocabulary::capped(
+            &self.vocabulary,
+            MAX_KEYTERMS,
+            MAX_KEYTERM_CHARS,
+            MAX_KEYTERM_TOTAL,
+        ) {
+            url.push_str("&keyterms=");
+            url.push_str(&query::value(term));
+        }
+        url
     }
 }
 
@@ -175,11 +202,48 @@ mod tests {
         let message: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
         assert_eq!(message["audio_base_64"], "AQD//w==");
         assert_eq!(message["commit"], true);
-        let stt = ElevenLabsTranscriber::new("wss://x/realtime", "scribe_v2_realtime", "pt", None);
+        let stt = ElevenLabsTranscriber::new(
+            "wss://x/realtime",
+            "scribe_v2_realtime",
+            "pt",
+            Vec::new(),
+            None,
+        );
         assert!(
             stt.url()
                 .ends_with("include_timestamps=true&language_code=pt")
         );
+        assert!(!stt.url().contains("keyterms"));
+        let stt = ElevenLabsTranscriber::new(
+            "wss://x/realtime",
+            "scribe_v2_realtime",
+            "pt",
+            vec!["Kubernetes".into(), "São Paulo".into()],
+            None,
+        );
+        assert!(
+            stt.url()
+                .ends_with("language_code=pt&keyterms=Kubernetes&keyterms=S%C3%A3o%20Paulo"),
+            "{}",
+            stt.url()
+        );
+    }
+
+    #[test]
+    fn a_glossary_over_the_limits_is_cut_not_refused() {
+        let mut vocabulary: Vec<String> = (0..100).map(|number| format!("t{number}")).collect();
+        vocabulary.insert(0, "x".repeat(MAX_KEYTERM_CHARS + 1));
+        let stt = ElevenLabsTranscriber::new(
+            "wss://x/realtime",
+            "scribe_v2_realtime",
+            "auto",
+            vocabulary,
+            None,
+        );
+        let url = stt.url();
+        assert_eq!(url.matches("&keyterms=").count(), MAX_KEYTERMS);
+        assert!(!url.contains(&"x".repeat(MAX_KEYTERM_CHARS + 1)));
+        assert!(reqwest::Url::parse(&url).is_ok());
     }
 
     #[test]
@@ -252,6 +316,7 @@ mod tests {
             &format!("ws://{address}/v1/speech-to-text/realtime"),
             "scribe_v2_realtime",
             "auto",
+            vec!["Kubernetes".into()],
             Some("xi-key".into()),
         );
         let frames = futures::stream::iter(vec![vec![0i16; 512]]).boxed();
@@ -276,7 +341,10 @@ mod tests {
             ]
         );
         let (asked, chunks) = server.await.unwrap();
-        assert!(asked.ends_with("include_timestamps=true xi-key"), "{asked}");
+        assert!(
+            asked.ends_with("include_timestamps=true&keyterms=Kubernetes xi-key"),
+            "{asked}"
+        );
         assert_eq!(chunks, 2);
     }
 }

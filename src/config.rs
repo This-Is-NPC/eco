@@ -91,6 +91,10 @@ pub struct SttConfig {
     /// Languages offered by the overlay's picker.
     #[serde(default = "default_languages")]
     pub languages: Vec<String>,
+    /// Words and names transcription is biased toward, the user's glossary;
+    /// the names of the people they have named are sent beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
 }
 
 /// Where a provider's key comes from.
@@ -140,6 +144,7 @@ impl Default for SttConfig {
             model: String::new(),
             language: Self::default_language(),
             languages: default_languages(),
+            vocabulary: Vec::new(),
         }
     }
 }
@@ -863,6 +868,21 @@ impl Config {
                 "language {:?} is not in languages",
                 stt.language
             )));
+        }
+        if stt.vocabulary.iter().any(|term| {
+            term.trim() != term || term.is_empty() || term.chars().any(char::is_control)
+        }) {
+            return fail(
+                "vocabulary terms must be trimmed, not empty and without control characters",
+            );
+        }
+        let terms: Vec<String> = stt
+            .vocabulary
+            .iter()
+            .map(|term| term.to_lowercase())
+            .collect();
+        if !distinct(&terms) {
+            return fail("vocabulary terms must not repeat, whatever their case");
         }
         let names: Vec<&String> = self.participants.iter().map(|p| &p.name).collect();
         if !distinct(&names) || names.iter().any(|name| name.trim().is_empty()) {
@@ -1811,6 +1831,39 @@ mod tests {
         let config = from_old(with("stt", json!({"model": "whisper"}))).unwrap();
         assert_eq!(config.stt.languages, ["auto", "pt", "en", "es"]);
         assert_eq!(config.stt.language, "pt");
+        assert_eq!(config.stt.vocabulary, Vec::<String>::new());
+    }
+
+    #[test]
+    fn vocabulary_round_trips_and_must_be_trimmed_unique_and_plain() {
+        let config = from_old(with(
+            "stt",
+            json!({"model": "whisper", "vocabulary": ["Kubernetes", "São Paulo", "Acme-2"]}),
+        ))
+        .unwrap();
+        assert_eq!(config.stt.vocabulary, ["Kubernetes", "São Paulo", "Acme-2"]);
+        assert_eq!(from_old(config.to_value()).unwrap(), config);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        assert_eq!(load(&path).unwrap().stt.vocabulary, config.stt.vocabulary);
+        // An empty glossary writes no line at all.
+        let plain = from_old(raw()).unwrap();
+        save(&plain, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("vocabulary"));
+        let cases = [
+            (json!([" Kubernetes"]), "trimmed"),
+            (json!([""]), "trimmed"),
+            (json!(["two\nlines"]), "control"),
+            (json!(["Ana", "ana"]), "repeat"),
+        ];
+        for (vocabulary, message) in cases {
+            let error = error_of(with(
+                "stt",
+                json!({"model": "whisper", "vocabulary": vocabulary}),
+            ));
+            assert!(error.contains(message), "{error:?} lacks {message:?}");
+        }
     }
 
     #[test]

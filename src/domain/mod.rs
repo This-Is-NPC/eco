@@ -18,3 +18,4 @@ pub mod prompts;
 pub mod segmenter;
 pub mod session;
 pub mod transcribers;
+pub mod vocabulary;

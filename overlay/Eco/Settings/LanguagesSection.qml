@@ -7,6 +7,8 @@ import Eco.Core
 // saved at once. The last one stays; deleting the default makes the first one
 // left the default. A language has no screen of its own.
 SettingsSection {
+  id: section
+
   name: I18n.t("settings.languages")
   note: I18n.t("settings.languages_note")
   columns: [{ title: I18n.t("settings.column_language"), weight: 0.7 }, { title: I18n.t("settings.language_default"), weight: 0.3 }]
@@ -27,8 +29,17 @@ SettingsSection {
   }
   commands: (config, row) => {
     const is = row !== null && row.id === config.stt.language
-    return [{ text: I18n.t("settings.default"), icon: "check",
-      tip: I18n.t(row === null ? "settings.pick_row_tip" : is ? "settings.language_is_default" : "settings.language_default_tip"),
-      enabled: row !== null && !is && !Eco.configSaving, run: () => settings.saveNow(d => d.stt.language = row.id) }]
+    return [
+      { text: I18n.t("settings.vocabulary"), icon: "edit", tip: I18n.t("settings.vocabulary_tip"),
+        enabled: !Eco.configSaving, run: () => glossary.ask(config.stt.vocabulary || []) },
+      { text: I18n.t("settings.default"), icon: "check",
+        tip: I18n.t(row === null ? "settings.pick_row_tip" : is ? "settings.language_is_default" : "settings.language_default_tip"),
+        enabled: row !== null && !is && !Eco.configSaving, run: () => settings.saveNow(d => d.stt.language = row.id) }
+    ]
+  }
+
+  // The glossary dialog; what it keeps is saved at once.
+  readonly property VocabularyDialog glossary: VocabularyDialog {
+    onSaved: terms => section.settings.saveNow(d => d.stt.vocabulary = terms)
   }
 }

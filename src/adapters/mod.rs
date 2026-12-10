@@ -48,6 +48,7 @@ pub mod people_files;
 pub mod pipe;
 #[cfg(target_os = "linux")]
 pub mod pipewire_devices;
+pub mod query;
 pub mod releases_github;
 #[cfg(target_os = "macos")]
 pub mod service_launchd;

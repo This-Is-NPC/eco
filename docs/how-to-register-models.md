@@ -240,6 +240,13 @@ A transcription model takes one more field, **FALLBACK PRICE PER MINUTE, USD
 (OPTIONAL)**. Leave it empty unless the provider reports no cost of its own; it
 only stands in where nothing else does. **SAVE**.
 
+**Words it should get right.** Under **Settings › Languages**, **VOCABULARY**
+opens the glossary: names, products and jargon the transcription is biased
+toward. The names of the people you have named are sent beside it, so naming a
+speaker once helps every later session hear them. Each provider takes only what
+it can hold (Nova-3 keyterms, Scribe keyterms, a Whisper prompt), so a long list
+never breaks a request.
+
 ## 4. Say which model does what
 
 **The first model of each type is its default.** Register one chat model and

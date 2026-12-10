@@ -223,16 +223,29 @@ TestCase {
     d.participants = [{ name: " Ana " }]
     d.kinds = [" meeting "]
     d.stt.languages = [" EN "]
+    d.stt.vocabulary = [" Kubernetes ", "", "Kubernetes", "Ana"]
     d.actions = [{ name: " ask ", model: " m " }]
     d.translation = { model: " m " }
     d.reviewer = { enabled: true, model: " m " }
     d.contexts = [{ name: " notes ", kinds: [] }]
     const next = Draft.normalised(d)
-    compare([next.participants[0].name, next.kinds, next.stt.languages, next.actions[0].name, next.actions[0].model,
+    compare([next.participants[0].name, next.kinds, next.stt.languages, next.stt.vocabulary, next.actions[0].name, next.actions[0].model,
       next.models[0].name, next.models[0].model, next.llm.model, next.stt.model, next.translation.model,
       next.reviewer.model, next.contexts[0].name, next.models[0].kinds, next.models[0].translates],
-      ["Ana", ["meeting"], ["en"], "ask", "m", "m", "id", "m", "w", "m", "m", "notes", ["meeting"], undefined])
+      ["Ana", ["meeting"], ["en"], ["Kubernetes", "Kubernetes", "Ana"], "ask", "m", "m", "id", "m", "w", "m", "m", "notes", ["meeting"], undefined])
     compare(d.models[0].name, " m ")
+  }
+
+  // A glossary saves trimmed; it is refused while a term is empty or two are
+  // the same without case.
+  function test_vocabulary_terms_are_saved_trimmed_and_must_differ() {
+    const d = draft([], "", "")
+    d.stt.vocabulary = [" Kubernetes", "Ana"]
+    compare(paths(d), [])
+    d.stt.vocabulary = ["", "Ana"]
+    compare(paths(d), ["stt.vocabulary"])
+    d.stt.vocabulary = ["ana", "Ana"]
+    compare(paths(d), ["stt.vocabulary"])
   }
 
   // An item's edit is made again on a saved config another save changed, only

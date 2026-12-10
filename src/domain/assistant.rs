@@ -1381,6 +1381,17 @@ impl Assistant {
         self.emit(json!({"type": "people", "people": people}));
     }
 
+    /// The names of everyone the user has named, in order, for the vocabulary
+    /// transcription is biased toward.
+    pub fn person_names(&self) -> Vec<String> {
+        self.inner
+            .people
+            .people()
+            .into_iter()
+            .map(|person| person.name)
+            .collect()
+    }
+
     pub fn adopt_live_speakers(&self) {
         let setup = self.state().setup.clone();
         let indexed = self.indexed(setup.as_deref());

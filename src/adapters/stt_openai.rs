@@ -31,8 +31,30 @@ pub struct OpenAITranscriber {
     model: String,
     /// `None` lets the server detect the language of each segment ("auto").
     language: Option<String>,
+    vocabulary: Vec<String>,
     /// The server refused `verbose_json` once; ask it for plain text from then on.
     plain: AtomicBool,
+}
+
+/// Whisper reads at most 224 tokens of prompt; a byte budget stays well under
+/// it, whatever the language, so a long glossary is never cut mid-term.
+const MAX_PROMPT_BYTES: usize = 800;
+
+/// The vocabulary as one prompt, comma-separated: whole terms only, while they
+/// fit the budget.
+fn prompt(vocabulary: &[String]) -> String {
+    let mut prompt = String::new();
+    for term in vocabulary {
+        let added = term.len() + usize::from(!prompt.is_empty()) * 2;
+        if prompt.len() + added > MAX_PROMPT_BYTES {
+            continue;
+        }
+        if !prompt.is_empty() {
+            prompt.push_str(", ");
+        }
+        prompt.push_str(term);
+    }
+    prompt
 }
 
 /// Words joined by single spaces: whisper.cpp joins its segments with newlines.
@@ -83,12 +105,13 @@ fn phrases(body: &Value, clip: f64) -> Result<Vec<Phrase>, String> {
 }
 
 impl OpenAITranscriber {
-    pub fn new(endpoint: Endpoint, model: &str, language: &str) -> Self {
+    pub fn new(endpoint: Endpoint, model: &str, language: &str, vocabulary: Vec<String>) -> Self {
         let language = (language != "auto").then(|| language.to_string());
         Self {
             endpoint,
             model: model.into(),
             language,
+            vocabulary,
             plain: AtomicBool::new(false),
         }
     }
@@ -106,6 +129,10 @@ impl OpenAITranscriber {
                 .text("response_format", format);
             if let Some(language) = &self.language {
                 form = form.text("language", language.clone());
+            }
+            let prompt = prompt(&self.vocabulary);
+            if !prompt.is_empty() {
+                form = form.text("prompt", prompt);
             }
             let response = self
                 .endpoint
@@ -159,9 +186,18 @@ mod tests {
         reply: &str,
         language: &str,
     ) -> (Result<Vec<Phrase>, TranscriptionError>, Vec<u8>) {
+        transcribe_with(status, reply, language, Vec::new()).await
+    }
+
+    async fn transcribe_with(
+        status: u16,
+        reply: &str,
+        language: &str,
+        vocabulary: Vec<String>,
+    ) -> (Result<Vec<Phrase>, TranscriptionError>, Vec<u8>) {
         let (base, seen) = serve_once(status, reply.as_bytes().to_vec()).await;
         let endpoint = Endpoint::new(&base, None, Duration::from_secs(5)).unwrap();
-        let stt = OpenAITranscriber::new(endpoint, "whisper-1", language);
+        let stt = OpenAITranscriber::new(endpoint, "whisper-1", language, vocabulary);
         let result = stt.transcribe(&vec![0; SAMPLE_RATE as usize]).await;
         let result = result.map(|transcript| transcript.phrases);
         let body = seen.lock().unwrap().body.clone();
@@ -223,6 +259,42 @@ mod tests {
         let (result, body) = transcribe(200, r#"{"text": "hello"}"#, "auto").await;
         assert_eq!(result.unwrap()[0].text, "hello");
         assert!(!contains(&body, b"name=\"language\""));
+        assert!(!contains(&body, b"name=\"prompt\""));
+    }
+
+    #[tokio::test]
+    async fn a_glossary_is_sent_as_the_prompt() {
+        let (result, body) = transcribe_with(
+            200,
+            r#"{"text": "Kubernetes"}"#,
+            "pt",
+            vec!["Kubernetes".into(), "São Paulo".into()],
+        )
+        .await;
+        assert_eq!(result.unwrap()[0].text, "Kubernetes");
+        assert!(
+            contains(
+                &body,
+                "name=\"prompt\"\r\n\r\nKubernetes, São Paulo".as_bytes()
+            ),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[test]
+    fn a_glossary_over_the_budget_is_cut_to_whole_terms() {
+        let vocabulary: Vec<String> = (0..100).map(|number| format!("term{number:03}")).collect();
+        let joined = prompt(&vocabulary);
+        assert!(joined.len() <= MAX_PROMPT_BYTES);
+        assert!(joined.starts_with("term000, term001"));
+        assert!(vocabulary.iter().any(|term| joined.ends_with(term)));
+        // Every term in it is whole.
+        for term in joined.split(", ") {
+            assert!(vocabulary.contains(&term.to_string()), "{term}");
+        }
+        assert_eq!(prompt(&[]), "");
+        assert_eq!(prompt(&["x".repeat(MAX_PROMPT_BYTES + 1)]), "");
     }
 
     #[tokio::test]
@@ -249,7 +321,7 @@ mod tests {
     async fn a_server_refusing_segments_is_asked_for_text_from_then_on() {
         let (base, _) = serve_once(400, b"verbose_json unsupported".to_vec()).await;
         let endpoint = Endpoint::new(&base, None, Duration::from_secs(5)).unwrap();
-        let stt = OpenAITranscriber::new(endpoint, "gpt-4o-transcribe", "pt");
+        let stt = OpenAITranscriber::new(endpoint, "gpt-4o-transcribe", "pt", Vec::new());
         // The retry finds the one-shot server gone: still an error, but remembered.
         assert!(
             stt.transcribe(&vec![0; SAMPLE_RATE as usize])

@@ -45,6 +45,7 @@ use crate::domain::notifications::{Notifications, Texts};
 use crate::domain::segmenter::SegmenterConfig;
 use crate::domain::session::Page;
 use crate::domain::transcribers::{Listening, Transcribers};
+use crate::domain::vocabulary;
 use crate::import;
 use crate::installer;
 use crate::paths;
@@ -400,17 +401,23 @@ async fn model_key(model: &Resolved) -> Result<Option<String>, Unbuilt> {
 impl Stt {
     /// The transcriber for live audio, or for a `file` — Deepgram streams only
     /// as fast as the audio plays, so a file goes to it segment by segment.
-    async fn build(stt: &Resolved, language: &str, file: bool) -> Result<Self, Unbuilt> {
+    async fn build(
+        stt: &Resolved,
+        language: &str,
+        file: bool,
+        vocabulary: &[String],
+    ) -> Result<Self, Unbuilt> {
         let key = model_key(stt).await?;
         let base = stt.base_url.trim_end_matches('/');
         if !(base.starts_with("ws://") || base.starts_with("wss://")) {
             let timeout = Duration::from_secs(30);
             let endpoint = Endpoint::new(base, key, timeout).map_err(|e| e.0)?;
-            let stt = OpenAITranscriber::new(endpoint, &stt.model, language);
+            let stt = OpenAITranscriber::new(endpoint, &stt.model, language, vocabulary.to_vec());
             return Ok(Self::Segments(Box::new(stt)));
         }
         if base.contains("deepgram.com") {
-            let deepgram = DeepgramTranscriber::new(base, &stt.model, language, key);
+            let deepgram =
+                DeepgramTranscriber::new(base, &stt.model, language, vocabulary.to_vec(), key);
             return Ok(if file {
                 Self::Segments(Box::new(deepgram))
             } else {
@@ -418,7 +425,8 @@ impl Stt {
             });
         }
         if base.contains("elevenlabs.io") {
-            let scribe = ElevenLabsTranscriber::new(base, &stt.model, language, key);
+            let scribe =
+                ElevenLabsTranscriber::new(base, &stt.model, language, vocabulary.to_vec(), key);
             return Ok(Self::Stream(Box::new(scribe)));
         }
         Err(format!("no streaming transcription known at {base}").into())
@@ -462,17 +470,35 @@ impl Built {
 /// The registered transcription models, by name.
 type Models = Arc<HashMap<String, Resolved>>;
 
+/// What a transcriber is built with: the registered models and the glossary,
+/// with the people's names, that biases them.
+#[derive(Clone, Default)]
+struct Building {
+    models: Models,
+    vocabulary: Arc<Vec<String>>,
+}
+
 /// What a session that needs a model is told while the config names none.
 const NO_TRANSCRIPTION_MODEL: &str = "no transcription model is chosen";
 
-/// The model `listening` names, built in its language.
-async fn build(models: &Models, listening: &Listening) -> Result<Stt, Unbuilt> {
+/// What transcription is biased toward: the glossary, then everyone the user
+/// has named, once each.
+fn keyterms(config: &Config, assistant: &Assistant) -> Vec<String> {
+    vocabulary::merged(&config.stt.vocabulary, &assistant.person_names())
+}
+
+/// The model `listening` names, built in its language, biased toward `vocabulary`.
+async fn build(
+    models: &Models,
+    listening: &Listening,
+    vocabulary: &[String],
+) -> Result<Stt, Unbuilt> {
     let name = &listening.model;
     if name.is_empty() {
         return Err(NO_TRANSCRIPTION_MODEL.into());
     }
     let stt = match models.get(name) {
-        Some(model) => Stt::build(model, &listening.language, false).await,
+        Some(model) => Stt::build(model, &listening.language, false, vocabulary).await,
         None => Err("not a registered transcription model".into()),
     };
     stt.map_err(|why| Unbuilt {
@@ -495,6 +521,8 @@ struct Channels {
     audio: Arc<dyn AudioDevices>,
     models: Models,
     built: Built,
+    /// The glossary and people names every transcriber is built with.
+    vocabulary: Arc<Vec<String>>,
     assistant: Assistant,
     emit: Emit,
     vad: SileroModel,
@@ -510,16 +538,17 @@ struct Channels {
 fn transcriber(
     who: String,
     reader: CapturedStream<'static>,
-    (models, cell): (Models, Ready),
+    (building, cell): (Building, Ready),
     from: Listening,
     assistant: Assistant,
     (emit, outages): (Emit, Outages),
     heard: Option<Arc<Mutex<InputVoices>>>,
 ) -> BoxFuture<'static, ()> {
     Box::pin(async move {
+        let Building { models, vocabulary } = building;
         let _stopped = outages.until_stopped(&who);
         let built = cell.get_or_init(|| async {
-            let built = build(&models, &from).await;
+            let built = build(&models, &from, &vocabulary).await;
             if let Err(why) = &built {
                 emit(why.stt_unavailable(&from.model));
             }
@@ -640,6 +669,7 @@ impl Channels {
                 audio,
                 models,
                 built,
+                vocabulary,
                 assistant,
                 emit,
                 vad,
@@ -759,7 +789,13 @@ impl Channels {
                 transcribers.follow(&wanted, &mut |input, listen| {
                     let (who, voices) = heard[input].clone();
                     let reader = hub.read(input).expect("the hub has every input");
-                    let model = (Arc::clone(models), built.cell(listen));
+                    let model = (
+                        Building {
+                            models: Arc::clone(models),
+                            vocabulary: Arc::clone(vocabulary),
+                        },
+                        built.cell(listen),
+                    );
                     let assistant = assistant.clone();
                     transcriber(
                         who,
@@ -960,6 +996,9 @@ struct Rig {
 async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
     let automatic = automatic::roles(&current);
     let config = automatic::filled(&current);
+    // What transcription is biased toward: the glossary, then everyone the
+    // user has named. A saved config restarts the pipeline, so it is read once.
+    let vocabulary: Arc<Vec<String>> = Arc::new(keyterms(&config, &assistant));
     let Rig {
         replay,
         audio,
@@ -1012,7 +1051,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
             language: config.stt.language.clone(),
         };
         let cell = built.cell(&listening);
-        let ready = cell.get_or_init(|| build(&transcription_models, &listening));
+        let ready = cell.get_or_init(|| build(&transcription_models, &listening, &vocabulary));
         if let Err(why) = ready.await {
             problems.push(why.stt_unavailable(name));
         }
@@ -1219,6 +1258,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         audio,
         models: transcription_models,
         built,
+        vocabulary,
         assistant: assistant.clone(),
         emit: Arc::clone(&emit),
         vad,
@@ -2085,8 +2125,9 @@ impl Session {
             self.rig.outages.clone(),
         );
         let assistant = self.assistant.clone();
+        let terms = keyterms(config, &assistant);
         self.importing = Some(tokio::spawn(async move {
-            match Stt::build(&stt_config, &request.language, true).await {
+            match Stt::build(&stt_config, &request.language, true, &terms).await {
                 Ok(stt) => {
                     let stt = stt.transcriber();
                     import::run(request, stt, &outages, vad, log, people, emit).await;
@@ -3739,7 +3780,7 @@ esac"#;
         let running = tokio::spawn(transcriber(
             "Eles".into(),
             reader,
-            (Arc::default(), cell),
+            (Building::default(), cell),
             listening,
             assistant.clone(),
             (Arc::clone(emit), outages.clone()),
@@ -5622,12 +5663,69 @@ esac"#;
         ];
         for (stt, file, expected) in cases {
             assert_eq!(
-                built(Stt::build(&stt, "pt", file).await),
+                built(Stt::build(&stt, "pt", file, &[]).await),
                 expected,
                 "{}",
                 stt.base_url
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_glossary_and_people_names_reach_the_built_transcriber() {
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        // Everyone the user named: Ana.
+        let dir = tempfile::tempdir().unwrap();
+        let (emit, _) = recorder();
+        let assistant = assistant(&emit, dir.path());
+        PeopleFiles::new(dir.path().join("people"))
+            .save(&crate::domain::people::Person::new("Ana"))
+            .unwrap();
+
+        // A Deepgram on this machine that keeps the URL it was opened with.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut asked = String::new();
+            // tungstenite fixes the callback's error type.
+            #[allow(clippy::result_large_err)]
+            let seen = |request: &Request, response: Response| {
+                asked = request.uri().to_string();
+                Ok(response)
+            };
+            let mut socket = tokio_tungstenite::accept_hdr_async(socket, seen)
+                .await
+                .unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(&message, Message::Text(text) if text.contains("CloseStream")) {
+                    break;
+                }
+            }
+            let _ = socket.close(None).await;
+            asked
+        });
+        let config = Config::from_value(json!({
+            "stt": {"model": "w", "vocabulary": ["Kubernetes", "ana"]},
+            "providers": [{"name": "dg", "base_url": format!("ws://{address}/deepgram.com/listen")}],
+            "models": [{"name": "w", "type": "transcription", "provider": "dg", "model": "nova-3"}],
+        }))
+        .unwrap();
+        // The glossary first, then the people, a name in both kept once.
+        let terms = keyterms(&config, &assistant);
+        assert_eq!(terms, ["Kubernetes", "ana"]);
+        let model = config.resolve(config.model("w").unwrap()).unwrap();
+        let stt = Stt::build(&model, "pt", false, &terms).await.unwrap();
+        let Stt::Stream(stt) = stt else {
+            panic!("Deepgram streams live audio")
+        };
+        let frames = futures::stream::iter(Vec::<Frame>::new()).boxed();
+        let _: Vec<_> = stt.transcribe(frames).collect().await;
+        let asked = server.await.unwrap();
+        assert!(asked.contains("keyterm=Kubernetes"), "{asked}");
+        assert!(asked.contains("keyterm=ana"), "{asked}");
     }
 
     #[tokio::test]
@@ -5745,7 +5843,7 @@ esac"#;
         let config = automatic::filled(&d.session.current);
         let resolve = |name| config.resolve(config.model(name).unwrap()).unwrap();
         assert!(matches!(
-            Stt::build(&resolve("nova-3"), "pt", false).await,
+            Stt::build(&resolve("nova-3"), "pt", false, &[]).await,
             Ok(Stt::Stream(_))
         ));
         assert!(chat_model(&resolve("gpt-6-luna")).await.is_ok());
@@ -6264,7 +6362,7 @@ esac"#;
         let transcribed = tokio::spawn(transcriber(
             "Eles".into(),
             hub.read("mic").unwrap(),
-            (Arc::default(), cell),
+            (Building::default(), cell),
             listening,
             assistant,
             (emit, Outages::default()),
@@ -6343,7 +6441,7 @@ esac"#;
         let transcribed = tokio::spawn(transcriber(
             "Eles".into(),
             hub.read("mic").unwrap(),
-            (Arc::default(), cell),
+            (Building::default(), cell),
             listening,
             assistant,
             (emit, Outages::default()),
@@ -6375,7 +6473,7 @@ esac"#;
         transcriber(
             "Eles".into(),
             hub.read("mic").unwrap(),
-            (Arc::default(), Ready::default()),
+            (Building::default(), Ready::default()),
             listening,
             assistant,
             (emit, Outages::default()),
@@ -6474,7 +6572,7 @@ esac"#;
         }))
         .unwrap();
         let model = config.resolved().remove(0);
-        let missing = Stt::build(&model, "pt", false).await.err().unwrap();
+        let missing = Stt::build(&model, "pt", false, &[]).await.err().unwrap();
         assert_eq!(missing.credential.as_deref(), Some(name.as_str()));
         let target = format!("eco:{name}");
         let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
@@ -6483,7 +6581,7 @@ esac"#;
             .unwrap();
         entry.set_password("sk-build").unwrap();
         let key = api_key(model.key()).await;
-        let built = Stt::build(&model, "pt", false).await;
+        let built = Stt::build(&model, "pt", false, &[]).await;
         entry.delete_credential().unwrap();
         assert_eq!(key, Ok(Some("sk-build".into())));
         assert!(matches!(built, Ok(Stt::Segments(_))));
@@ -6517,6 +6615,7 @@ esac"#;
             audio: Arc::new(FakeAudio::default()),
             models: Arc::default(),
             built: Built::default(),
+            vocabulary: Arc::default(),
             assistant: assistant(&emit, dir.path()),
             emit,
             vad: vad(),
@@ -6602,6 +6701,7 @@ esac"#;
             audio: Arc::new(FakeAudio::default()),
             models: Arc::default(),
             built,
+            vocabulary: Arc::default(),
             assistant: assistant(&emit, dir.path()),
             emit,
             vad: vad(),

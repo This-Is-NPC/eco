@@ -100,7 +100,7 @@ async fn chat(model: &Resolved) -> Result<(), Failed> {
 /// its batch request, or, when it only streams, by opening and closing a stream.
 async fn transcription(model: &Resolved) -> Result<(), Failed> {
     let failed = |why: crate::ports::TranscriptionError| Failed::Answered(why.refusal, why.why);
-    match Stt::build(model, "auto", true).await? {
+    match Stt::build(model, "auto", true, &[]).await? {
         Stt::Segments(stt) => {
             let silence = vec![0i16; SAMPLE_RATE as usize];
             stt.transcribe(&silence).await.map(drop).map_err(failed)
