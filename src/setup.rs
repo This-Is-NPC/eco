@@ -25,7 +25,7 @@ struct Model {
     file: &'static str,
 }
 
-const MODELS: [Model; 2] = [
+const MODELS: [Model; 3] = [
     // The export with declared input shapes and no nested sample-rate branches:
     // tract cannot type the branches of the default `silero_vad.onnx`.
     Model {
@@ -40,6 +40,14 @@ const MODELS: [Model; 2] = [
         url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx",
         sha256: "b50810498b5bcf5773d086f6993d344476bd0c88b566a41e8d801aaf8461efad",
         file: paths::SPEAKER_MODEL_FILE,
+    },
+    // pyannote segmentation 3.0 (MIT, CNRS) exported by sherpa-onnx, for
+    // overlap-aware speech segmentation.
+    Model {
+        name: "pyannote segmentation 3.0",
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx",
+        sha256: "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+        file: paths::SEGMENTATION_MODEL_FILE,
     },
 ];
 

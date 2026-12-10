@@ -543,6 +543,75 @@ move, the longest 2,215 s (EN2002d, 12.7%). The 9 h took 19 min on 12 threads
 in memory by the harness; the run of 2026-10-05, offline only, took 11 min.
 The collar 0.5 s row was not measured again.
 
+## Overlap-aware segmentation (2026-12-10)
+
+The diarizer child now also runs pyannote segmentation 3.0 (MIT, CNRS; the
+export sherpa-onnx published, `model.onnx`, sha256
+`220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079`) through
+tract: 10 s windows of a region every 5 s, its 7-class powerset decoded to how
+many of three local speakers each 16.875 ms frame holds, and the windows
+averaged where they meet (Hamming-weighted). Runs shorter than 100 ms are
+dropped, silence gaps under 100 ms filled and overlaps under 200 ms called one
+speaker. A 1.5 s window holding one speaker is embedded whole; one holding an
+overlap is embedded from the longest one-speaker stretch in it (or not at all
+when that is under 0.5 s), so the second voice does not pollute it. When the
+model's local slots anchor two different speakers in an overlap and the next
+speaker heard is one of them, the other is told as a second turn over the same
+stretch.
+
+Same setup as the [baseline](#baseline-and-diagnosis-2026-11-03):
+`mise run bench:diarization`, release build, CAM++, collar 0, threshold 0.7,
+merge 0.3, min share 2%, settle 120 windows, re-cluster at 0.5 every 400
+windows. Dev and held-out are the same eight meetings. Data: AMI Mix-Headset
+(CC BY 4.0).
+
+| | Baseline | Now | Bar | |
+|---|---|---|---|---|
+| Dev missed / false alarm / confusion | 19.5 / 3.7 / 3.4 | 19.0 / 3.8 / 3.4 | | |
+| Dev DER | 26.6 | 26.2 | down | met |
+| Dev confusion | 3.4 | 3.4 | not up | met |
+| Dev purity / cover | 83.3 / 83.6 | 82.6 / 82.9 | | |
+| Held-out missed / false alarm / confusion | 18.6 / 2.1 / 2.2 | 18.2 / 2.2 / 2.3 | | |
+| Held-out DER | 23.0 | 22.7 | down | met |
+| Held-out confusion | 2.2 | 2.3 | not up | **not met**, 0.1 up |
+| Held-out purity / cover | 84.8 / 84.8 | 84.2 / 84.2 | | |
+
+The held-out set was run after the settings were fixed on dev. DER falls 0.4
+points on dev and 0.3 on held-out, all of it missed speech minus 0.1 of false
+alarm: the added overlap turns cover speech eco used to miss. Confusion stays
+exactly at the dev baseline and rises 0.1 point on held-out. Purity and cover
+fall 0.6 to 0.7 point on both.
+
+Speed: the segmentation costs about half the throughput, 27 to 30 times real
+time on dev (49 to 58 before) and 23 to 30 on held-out (36 to 53 before).
+Per region, the added work is one 10 s window pass per 5 s of audio, on the
+child's thread, before the region is embedded and told; it adds no buffering,
+since a region arrives whole, and the daemon's 32-region backlog bound is
+unchanged. Peak RSS of the bench process, which holds the whole WAV and the
+models: 322 MB against 317 MB before.
+
+What the numbers say: the segmentation finds the overlapped speech, but
+turning it into a second speaker that the scoring credits is where most of the
+gain is lost. Backchannel overlaps (about half of the overlap time) have no
+clean window for the second speaker near them, so no second turn is told, and
+a wrong second speaker moves missed speech into confusion, not out of DER.
+The gap is not in the clustering constants: a grid over threshold 0.5 to 0.8,
+merge 0.2 to 0.4 and re-cluster 0.4 to 0.6 moves DER by under 0.4 point and
+confusion by under 0.2.
+
+The parity test (`segmentation_tract`) checks the model's powerset classes,
+the stitched means and the runs against ONNX Runtime on 12 s of TS3004a (AMI,
+CC BY 4.0) in `tests/fixtures/segmentation-clips.s16`.
+
+Coverage (`mise run coverage`): `src/adapters/segmentation_tract.rs` is at
+98.52% of lines. Line 56 is the input-fact error tract raises for a shape no
+input has (as in `speaker_tract`), line 65 is `installed` finding no model,
+which reads the user's real paths, and lines 419 and 453 are lines of the
+tests themselves.
+`src/domain/diarization.rs` is at 99.69%: line 897, the push of a second turn,
+is counted missed by the report although the test that reads that turn
+passes, like the report's other unnamed artefacts.
+
 ## Streaming transcription (2026-10-05)
 
 The first 2 minutes of AMI ES2004a (English, four people in a room) replayed

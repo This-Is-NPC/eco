@@ -24,7 +24,7 @@ dotnet = { version = "8.0.427", os = ["windows"] }
 _.file = ".env"
 
 [tasks.setup]
-description = "Download the Silero VAD and WeSpeaker CAM++ models into the eco data directory"
+description = "Download the Silero VAD, WeSpeaker CAM++ and pyannote segmentation models into the eco data directory"
 run = "scripts/setup"
 run_windows = "python scripts/setup"
 

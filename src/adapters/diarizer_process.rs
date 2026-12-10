@@ -17,12 +17,13 @@ use std::thread;
 
 use serde_json::{Value, json};
 
+use crate::adapters::segmentation_tract::TractSegmenter;
 use crate::adapters::speaker_tract::TractEmbedder;
 use crate::domain::diarization::{
     Clustering, Diarizer, Moved, Recluster, Reclustered, Turn, Update,
 };
 use crate::domain::segmenter::Segment;
-use crate::ports::{SAMPLE_RATE, SpeakerEmbedder};
+use crate::ports::{SAMPLE_RATE, SpeakerEmbedder, SpeechSegmenter};
 
 /// Speech regions that wait, at most, for the child; a region is at most 15 s
 /// (480 kB).
@@ -299,7 +300,18 @@ pub fn serve(model: &Path) -> anyhow::Result<()> {
 /// `serve`, reading regions from `input` and writing what each told to `out`.
 fn serve_on(model: &Path, input: impl Read, out: impl Write) -> anyhow::Result<()> {
     let embedder = TractEmbedder::load(model).map_err(|e| anyhow::anyhow!(e.0))?;
-    serve_with(&embedder, Clustering::default(), &start_worker, input, out)
+    let segmenter = TractSegmenter::installed().map_err(|e| anyhow::anyhow!(e.0))?;
+    let segmenter: Option<&dyn SpeechSegmenter> = segmenter
+        .as_ref()
+        .map(|segmenter| segmenter as &dyn SpeechSegmenter);
+    serve_with(
+        &embedder,
+        segmenter,
+        Clustering::default(),
+        &start_worker,
+        input,
+        out,
+    )
 }
 
 /// Run a re-cluster on a thread of its own; its result arrives on the channel.
@@ -317,12 +329,13 @@ fn start_worker(job: Recluster) -> Receiver<Reclustered> {
 /// input ends.
 fn serve_with(
     embedder: &dyn SpeakerEmbedder,
+    segmenter: Option<&dyn SpeechSegmenter>,
     clustering: Clustering,
     start: &dyn Fn(Recluster) -> Receiver<Reclustered>,
     input: impl Read,
     mut out: impl Write,
 ) -> anyhow::Result<()> {
-    let mut diarizer = Diarizer::new(embedder, clustering);
+    let mut diarizer = Diarizer::new(embedder, segmenter, clustering);
     let mut tell = |update: &Update| -> std::io::Result<()> {
         writeln!(out, "{}", to_json(update))?;
         out.flush()
@@ -636,6 +649,7 @@ cat > input
         let mut out = Vec::new();
         serve_with(
             &ByFirstSample,
+            None,
             clustering,
             &delivery,
             input.as_slice(),

@@ -90,6 +90,7 @@ impl Places {
             models: vec![
                 ("Silero VAD", paths::vad_model()),
                 ("WeSpeaker CAM++", paths::speaker_model()),
+                ("pyannote segmentation 3.0", paths::segmentation_model()),
             ],
             config: paths::config_file(),
             #[cfg(target_os = "linux")]

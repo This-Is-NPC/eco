@@ -54,14 +54,16 @@ restarts it on the new one first and says so on stderr:
 eco setup --harnesses agents,claude-code
 ```
 
-`eco setup` downloads the two models eco runs on the laptop — Silero VAD, which
-finds speech, and WeSpeaker CAM++, which tells voices apart — checks each
+`eco setup` downloads the three models eco runs on the laptop — Silero VAD,
+which finds speech; WeSpeaker CAM++, which tells voices apart; and pyannote
+segmentation 3.0, which finds overlapping speakers — checks each
 against a pinned checksum, loads eco's Hyprland rules (step 4) and publishes the
 `eco` skill for agents:
 
 ```
 eco: saved /home/you/.local/share/eco/models/silero_vad.onnx
 eco: saved /home/you/.local/share/eco/models/wespeaker_campplus.onnx
+eco: saved /home/you/.local/share/eco/models/pyannote_segmentation_3.onnx
 eco: Hyprland rules added in /home/you/.config/hypr/bindings.lua; `hyprctl reload` loads them
 eco: skill /home/you/.agents/skills/eco/SKILL.md installed
 eco: skill /home/you/.claude/skills/eco/SKILL.md installed
@@ -72,6 +74,7 @@ Run again, it downloads and changes nothing:
 ```
 eco: /home/you/.local/share/eco/models/silero_vad.onnx is up to date
 eco: /home/you/.local/share/eco/models/wespeaker_campplus.onnx is up to date
+eco: /home/you/.local/share/eco/models/pyannote_segmentation_3.onnx is up to date
 eco: Hyprland rules in /home/you/.config/hypr/bindings.lua are up to date
 eco: skill /home/you/.agents/skills/eco/SKILL.md is up to date
 eco: skill /home/you/.claude/skills/eco/SKILL.md is up to date
@@ -303,12 +306,13 @@ the MSI by hand and the old install is still there; remove it with
    > eco setup
    eco: Silero VAD ships with eco: C:\Program Files\eco\share\eco\models\silero_vad.onnx
    eco: WeSpeaker CAM++ ships with eco: C:\Program Files\eco\share\eco\models\wespeaker_campplus.onnx
+   eco: pyannote segmentation 3.0 ships with eco: C:\Program Files\eco\share\eco\models\pyannote_segmentation_3.onnx
    ```
 
    (Written from the code; not run on an installed MSI.) The models are
    third-party files under their own licences, which ship as
    `MODELS-LICENSES.txt` beside the program: Silero VAD is MIT, WeSpeaker
-   CAM++ is Apache-2.0. `eco setup` also registers the name and icon of eco's
+   CAM++ is Apache-2.0 and pyannote segmentation 3.0 is MIT. `eco setup` also registers the name and icon of eco's
    notifications for your account (below); you never need it after the MSI.
 
 3. **There is no config to write.** As step 3 says for Linux, eco starts
@@ -581,6 +585,7 @@ eco: downloading eco-0.9.1-macos-aarch64.tar.gz
 eco: installed eco in /Users/you/Applications/eco
 eco: /Users/you/Library/Application Support/eco/models/silero_vad.onnx is up to date
 eco: /Users/you/Library/Application Support/eco/models/wespeaker_campplus.onnx is up to date
+eco: /Users/you/Library/Application Support/eco/models/pyannote_segmentation_3.onnx is up to date
 eco: starting eco from the desktop is not available on this system yet
 eco: add /Users/you/Applications/eco/bin to your PATH, e.g. in ~/.zprofile: export PATH="$HOME/Applications/eco/bin:$PATH"
 eco: installed. Next: eco start
@@ -824,18 +829,18 @@ $ eco version
 With a daemon, `latest` is what that daemon last found, `null` before its
 first check; with none, `eco version` asks GitHub itself.
 
-`eco doctor` checks the installed files, the VAD and speaker models, that the
+`eco doctor` checks the installed files, the models, that the
 config loads, that each secret's source resolves (by name; it never reads
 out a key), that the daemon runs and is this eco, and the global shortcuts
 (that the Hyprland config loads eco's rules on Linux; the keys the daemon
 registered on Windows). It prints one JSON object, a list of `{check, ok,
 detail, fix}`, and exits 1 when any check fails. From the checkout's eco, in
-the home under `/tmp` with no speaker model and no Hyprland config
+the home under `/tmp` with no speaker or segmentation model and no Hyprland config
 (`/home/you/eco` is a placeholder for the checkout):
 
 ```console
 $ eco doctor
-{"ok":false,"data":[{"check":"installed","ok":false,"detail":"/home/you/eco/target/debug/eco runs without lib/eco/eco-window, share/eco/overlay/shell.qml beside it","fix":"install eco again (docs/how-to-install-and-remove.md)"},{"check":"models","ok":false,"detail":"missing: WeSpeaker CAM++ (/tmp/eco-r7/.local/share/eco/models/wespeaker_campplus.onnx)","fix":"run eco setup"},{"check":"config","ok":true,"detail":"/tmp/eco-r7/.config/eco/config.toml loads","fix":""},{"check":"key:whisper-lan","ok":true,"detail":"needs no key","fix":""},{"check":"key:deepgram","ok":true,"detail":"DEEPGRAM_API_KEY is set","fix":""},{"check":"key:gemini-flash","ok":true,"detail":"OPENROUTER_API_KEY is set","fix":""},{"check":"key:claude-haiku","ok":true,"detail":"OPENROUTER_API_KEY is set","fix":""},{"check":"daemon","ok":true,"detail":"running, version 0.4.0","fix":""},{"check":"shortcuts","ok":false,"detail":"cannot read /tmp/eco-r7/.config/hypr/bindings.lua: No such file or directory (os error 2)","fix":"run eco setup"}]}
+{"ok":false,"data":[{"check":"installed","ok":false,"detail":"/home/you/eco/target/debug/eco runs without lib/eco/eco-window, share/eco/overlay/shell.qml beside it","fix":"install eco again (docs/how-to-install-and-remove.md)"},{"check":"models","ok":false,"detail":"missing: WeSpeaker CAM++ (/tmp/eco-r7/.local/share/eco/models/wespeaker_campplus.onnx), pyannote segmentation 3.0 (/tmp/eco-r7/.local/share/eco/models/pyannote_segmentation_3.onnx)","fix":"run eco setup"},{"check":"config","ok":true,"detail":"/tmp/eco-r7/.config/eco/config.toml loads","fix":""},{"check":"key:whisper-lan","ok":true,"detail":"needs no key","fix":""},{"check":"key:deepgram","ok":true,"detail":"DEEPGRAM_API_KEY is set","fix":""},{"check":"key:gemini-flash","ok":true,"detail":"OPENROUTER_API_KEY is set","fix":""},{"check":"key:claude-haiku","ok":true,"detail":"OPENROUTER_API_KEY is set","fix":""},{"check":"daemon","ok":true,"detail":"running, version 0.4.0","fix":""},{"check":"shortcuts","ok":false,"detail":"cannot read /tmp/eco-r7/.config/hypr/bindings.lua: No such file or directory (os error 2)","fix":"run eco setup"}]}
 ```
 
 ---
@@ -857,7 +862,7 @@ The package owns these; `pacman -Ql eco` lists every file and where it is:
 
 | what | where |
 |---|---|
-| the VAD and speaker models | `~/.local/share/eco/models/` |
+| the VAD, speaker and segmentation models | `~/.local/share/eco/models/` |
 | the agent skill | `~/.agents/skills/eco/SKILL.md` and `~/.claude/skills/eco/SKILL.md` |
 | the line loading the Hyprland rules | the end of `~/.config/hypr/bindings.lua` |
 

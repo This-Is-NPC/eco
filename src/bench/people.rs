@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use crate::adapters::speaker_tract::TractEmbedder;
 use crate::adapters::vad_silero::SileroModel;
 use crate::bench::der::{Segment, parse_rttm};
-use crate::bench::diarization::diarize;
+use crate::bench::diarization::{diarize, segmenter};
 use crate::domain::diarization::{Clustering, Diarization, diarize as cluster};
 use crate::domain::people::{Person, ranked};
 use crate::paths;
@@ -39,6 +39,7 @@ pub async fn run(dir: PathBuf, series: Vec<String>) -> Result<()> {
     let embedder =
         TractEmbedder::load(&paths::speaker_model()).map_err(|e| anyhow::anyhow!(e.0))?;
     let vad = SileroModel::load(&paths::vad_model())?;
+    let segmenter = segmenter()?;
     let mut people: Vec<Person> = Vec::new();
     // (reference speaker, voice) of every speaker found outside the `a` meetings.
     let mut heard: Vec<(String, Vec<f32>)> = Vec::new();
@@ -51,7 +52,13 @@ pub async fn run(dir: PathBuf, series: Vec<String>) -> Result<()> {
                     .with_context(|| base.display().to_string())?,
             )
             .map_err(anyhow::Error::msg)?;
-            let (regions, _) = diarize(&base.with_extension("wav"), &vad, &embedder).await?;
+            let (regions, _) = diarize(
+                &base.with_extension("wav"),
+                &vad,
+                &embedder,
+                segmenter.as_ref(),
+            )
+            .await?;
             let diarization = cluster(&regions, Clustering::default());
             let found = references(&diarization, &reference);
             println!("{name}: {} speakers found", found.len());

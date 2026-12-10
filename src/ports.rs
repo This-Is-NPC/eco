@@ -189,6 +189,29 @@ pub trait SpeakerEmbedder: Send + Sync {
     fn embed(&self, pcm: &[i16]) -> Result<Vec<f32>, EmbeddingError>;
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SegmentationError(pub String);
+
+/// A stretch of audio with a constant number of voices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Voices {
+    /// Seconds from the start of the audio.
+    pub start: f64,
+    pub end: f64,
+    /// How many people talk at once: 0 silence, 1 one speaker, 2 overlapping ones.
+    pub count: u8,
+    /// The local speaker slots talking, one bit each, as the model numbers them
+    /// in its window: a single bit for one speaker, two for an overlap.
+    pub slots: u8,
+}
+
+/// Overlap-aware speech segmentation: how many voices talk in each stretch.
+pub trait SpeechSegmenter: Send + Sync {
+    /// Runs of constant voice count over `pcm` (16 kHz mono), in order, covering it.
+    fn voices(&self, pcm: &[i16]) -> Result<Vec<Voices>, SegmentationError>;
+}
+
 /// What a streaming transcriber hears.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Heard {

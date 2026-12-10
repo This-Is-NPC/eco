@@ -56,6 +56,7 @@ pub mod pipe;
 pub mod pipewire_devices;
 pub mod query;
 pub mod releases_github;
+pub mod segmentation_tract;
 #[cfg(target_os = "macos")]
 pub mod service_launchd;
 #[cfg(target_os = "linux")]

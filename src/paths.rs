@@ -285,6 +285,9 @@ pub const VAD_MODEL_FILE: &str = "silero_vad.onnx";
 /// The file name of the WeSpeaker CAM++ speaker model.
 pub const SPEAKER_MODEL_FILE: &str = "wespeaker_campplus.onnx";
 
+/// The file name of the pyannote segmentation 3.0 model.
+pub const SEGMENTATION_MODEL_FILE: &str = "pyannote_segmentation_3.onnx";
+
 /// The model `file` a package ships, `<prefix>/share/eco/models/<file>`.
 pub fn shipped_model(file: &str) -> Option<PathBuf> {
     shipped(&format!("models/{file}"))
@@ -308,6 +311,10 @@ pub fn vad_model() -> PathBuf {
 
 pub fn speaker_model() -> PathBuf {
     model(env::current_exe().ok().as_deref(), SPEAKER_MODEL_FILE)
+}
+
+pub fn segmentation_model() -> PathBuf {
+    model(env::current_exe().ok().as_deref(), SEGMENTATION_MODEL_FILE)
 }
 
 pub fn people_dir() -> PathBuf {
@@ -465,6 +472,7 @@ mod tests {
             layout.hypr_bindings(),
             layout.model(VAD_MODEL_FILE),
             layout.model(SPEAKER_MODEL_FILE),
+            layout.model(SEGMENTATION_MODEL_FILE),
             layout.people_dir(),
             layout.sessions_dir(),
             layout.socket_path(),
@@ -491,6 +499,7 @@ mod tests {
             "/cfg/hypr/bindings.lua",
             "/data/eco/models/silero_vad.onnx",
             "/data/eco/models/wespeaker_campplus.onnx",
+            "/data/eco/models/pyannote_segmentation_3.onnx",
             "/data/eco/people",
             "/data/eco/sessions",
             "/run/user/1000/eco.sock",
@@ -512,6 +521,7 @@ mod tests {
             "/home/you/.config/hypr/bindings.lua".into(),
             "/home/you/.local/share/eco/models/silero_vad.onnx".into(),
             "/home/you/.local/share/eco/models/wespeaker_campplus.onnx".into(),
+            "/home/you/.local/share/eco/models/pyannote_segmentation_3.onnx".into(),
             "/home/you/.local/share/eco/people".into(),
             "/home/you/.local/share/eco/sessions".into(),
             format!("{runtime}/eco.sock"),
@@ -570,6 +580,7 @@ mod tests {
             layout.config_file(),
             layout.model(VAD_MODEL_FILE),
             layout.model(SPEAKER_MODEL_FILE),
+            layout.model(SEGMENTATION_MODEL_FILE),
             layout.people_dir(),
             layout.sessions_dir(),
             layout.socket_path(),
@@ -584,6 +595,7 @@ mod tests {
             "/Users/you/Library/Application Support/eco/config.toml",
             "/Users/you/Library/Application Support/eco/models/silero_vad.onnx",
             "/Users/you/Library/Application Support/eco/models/wespeaker_campplus.onnx",
+            "/Users/you/Library/Application Support/eco/models/pyannote_segmentation_3.onnx",
             "/Users/you/Library/Application Support/eco/people",
             "/Users/you/Library/Application Support/eco/sessions",
             "/var/folders/ab/T/eco.sock",
@@ -624,6 +636,7 @@ mod tests {
             layout.config_file(),
             layout.model(VAD_MODEL_FILE),
             layout.model(SPEAKER_MODEL_FILE),
+            layout.model(SEGMENTATION_MODEL_FILE),
             layout.people_dir(),
             layout.sessions_dir(),
             layout.socket_path(),
@@ -638,6 +651,7 @@ mod tests {
             r"C:\Users\you\AppData\Roaming\eco\config.toml",
             r"C:\Users\you\AppData\Local\eco\models\silero_vad.onnx",
             r"C:\Users\you\AppData\Local\eco\models\wespeaker_campplus.onnx",
+            r"C:\Users\you\AppData\Local\eco\models\pyannote_segmentation_3.onnx",
             r"C:\Users\you\AppData\Local\eco\people",
             r"C:\Users\you\AppData\Local\eco\sessions",
             r"\\.\pipe\eco-you",
