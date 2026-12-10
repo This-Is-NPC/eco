@@ -68,7 +68,7 @@ function answering(draft, use, kind, action) {
   if (use === "translation")
     steps.push(draft.translation && draft.translation.model || "")
   if (use === "cleanup")
-    steps.push(draft.stt.cleanup && draft.stt.cleanup.model || "")
+    steps.push(draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && draft.stt.cleanup.model || "")
   steps.push(use === "transcription" ? draft.stt.model : draft.llm.model)
   const at = steps.findIndex(known)
   return { name: at < 0 ? "" : steps[at], own: at === 0 }
@@ -98,7 +98,7 @@ function resolved(draft, defaults) {
   fill("chat", draft.llm.model, name => { next.llm.model = name })
   fill("translation", draft.translation && draft.translation.model, name => { next.translation = { model: name } })
   fill("review", draft.reviewer && draft.reviewer.model, name => { next.reviewer = Object.assign({ enabled: false }, next.reviewer, { model: name }) })
-  fill("cleanup", draft.stt.cleanup && draft.stt.cleanup.model, name => {
+  fill("cleanup", draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && draft.stt.cleanup.model, name => {
     next.stt.cleanup = Object.assign({ mode: "llm" }, next.stt.cleanup, { model: name })
   })
   return { draft: next, automatic: automatic }
@@ -321,7 +321,7 @@ function normalised(d) {
   if (next.reviewer)
     next.reviewer.model = trim(next.reviewer.model)
   if (next.stt.cleanup) {
-    next.stt.cleanup.mode = next.stt.cleanup.mode === "llm" ? "llm" : "off"
+    next.stt.cleanup.mode = ["off", "local", "llm"].includes(next.stt.cleanup.mode) ? next.stt.cleanup.mode : "off"
     next.stt.cleanup.model = trim(next.stt.cleanup.model || "")
     next.stt.cleanup.timeout_ms = Math.min(30000, Math.max(100, Number(next.stt.cleanup.timeout_ms) || 1500))
   }
@@ -450,7 +450,7 @@ function problems(d) {
     if (!(timeout >= 100 && timeout <= 30000))
       add("stt.cleanup.timeout_ms", "settings.invalid_cleanup")
     const model = (d.stt.cleanup.model || "").trim()
-    if (model && !typed("chat").includes(model))
+    if (d.stt.cleanup.mode === "llm" && model && !typed("chat").includes(model))
       add("stt.cleanup.model", "settings.invalid_cleanup")
   }
   // A default may name no model, as before any is registered; one it names is registered.

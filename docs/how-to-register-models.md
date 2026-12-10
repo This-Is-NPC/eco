@@ -300,12 +300,20 @@ with it in every kind.
 **No fallback.** If a model is down, what uses it says so; eco never quietly
 answers with another one.
 
-**Cleanup uses a chat model too.** In **Languages**, CLEANUP turns it on and
-picks its model (the chat default when none is picked) and how long a line may
-take. It tidies each kept line after it is shown: fillers and stutters go,
-punctuation is fixed, and nothing said is lost. It never translates or answers,
-and a line that loses a number, a negation, a name, code or one of your
-vocabulary terms is left exactly as transcription wrote it.
+**Cleanup runs on this device or in a chat model.** In **Languages**, CLEANUP
+turns it on and picks how. **On this device** runs eco's on-device tagger
+offline, in English only; `eco setup` downloads its model when the config asks
+for it. **Chat model** sends each line to a chat model (the chat default when
+none is picked), which supports every language. Either way it tidies each kept
+line after it is shown: fillers and stutters go, punctuation is fixed, and
+nothing said is lost. It never translates or answers, and a line that loses a
+number, a negation, a name, code or one of your vocabulary terms is left
+exactly as transcription wrote it.
+
+The on-device model is `CleanupTaggerV3.1` (Apache-2.0), from Anomaly's Hex,
+built on the `jhu-clsp/ettin-encoder-32m` backbone (Apache-2.0). Its files live
+in `~/.local/share/eco/models/cleanup-v3/`, downloaded from the project's
+release only when local cleanup is configured, each checked by SHA-256.
 
 ## 5. Check it
 
@@ -339,8 +347,8 @@ from = "Kubernets"                    # as transcription often hears it
 to = "Kubernetes"                     # what it is written as
 
 [stt.cleanup]                         # optional: tidies kept lines afterwards
-mode = "llm"                          # "off" (default) or "llm"
-model = "gemini"                      # a chat model; the chat default when absent
+mode = "llm"                          # "off" (default), "local" (on device, English) or "llm"
+model = "gemini"                      # a chat model for "llm"; the chat default when absent
 timeout_ms = 1500                     # per line, 100 to 30000
 
 [llm]

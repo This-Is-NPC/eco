@@ -14,6 +14,7 @@ pub mod call_detector_linux;
 #[cfg(not(target_os = "linux"))]
 pub mod call_detector_unsupported;
 pub mod cleanup_llm;
+pub mod cleanup_tract;
 pub mod control_socket;
 pub mod credentials;
 #[cfg(any(windows, target_os = "macos"))]

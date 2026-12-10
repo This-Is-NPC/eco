@@ -51,14 +51,22 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// Download each model unless the package ships it or the one in place already
-/// has the pinned checksum.
-pub async fn run() -> Result<Vec<String>> {
+/// has the pinned checksum; with `cleanup`, the on-device cleanup bundle too.
+pub async fn run(cleanup: bool) -> Result<Vec<String>> {
     let client = http::client(None)?;
     let mut done = Vec::new();
     for model in &MODELS {
         let shipped = paths::shipped_model(model.file);
         let target = paths::downloaded_model(model.file);
         done.push(ensure(&client, model, shipped.as_deref(), &target).await?);
+    }
+    if cleanup {
+        let dir = crate::adapters::cleanup_tract::model_dir();
+        done.push(
+            crate::adapters::cleanup_tract::install(&client, &dir)
+                .await
+                .map_err(|failure| anyhow::anyhow!(failure.0))?,
+        );
     }
     Ok(done)
 }

@@ -332,6 +332,21 @@ TestCase {
     compare(d.stt.cleanup.model, "")
   }
 
+  // Local cleanup runs on this device with no chat model: it follows no chat
+  // default and names none.
+  function test_local_cleanup_needs_no_chat_model() {
+    const d = draft(JSON.parse(JSON.stringify(registered)), "", "")
+    d.stt.cleanup = { mode: "local", model: "", timeout_ms: 1500 }
+    // The daemon names no cleanup model while cleanup is local.
+    const picked = { transcription: "w", chat: "m", translation: "m", review: "m", cleanup: "",
+      automatic: ["transcription", "translation", "review"] }
+    const shown = Draft.resolved(d, picked)
+    compare(shown.automatic, ["transcription", "translation", "review"])
+    compare(shown.draft.stt.cleanup.model, "")
+    compare(Draft.defaults(shown.draft, "m").map(entry => entry.use), ["translation", "review"])
+    verify(!Draft.users(shown.draft, "m").some(entry => entry.role === "cleanup"))
+  }
+
   // Cleanup names a registered chat model when it names one, and its timeout
   // stays within what the daemon takes.
   function test_cleanup_names_a_registered_chat_model_and_a_sane_timeout() {
@@ -344,6 +359,12 @@ TestCase {
     compare(paths(d), ["stt.cleanup.timeout_ms"])
     d.stt.cleanup = { mode: "off", model: "m", timeout_ms: 1500 }
     compare(paths(d), [])
+    // Local names no chat model, so one that is gone is no problem; its
+    // timeout still is.
+    d.stt.cleanup = { mode: "local", model: "gone", timeout_ms: 1500 }
+    compare(paths(d), [])
+    d.stt.cleanup = { mode: "local", model: "", timeout_ms: 50 }
+    compare(paths(d), ["stt.cleanup.timeout_ms"])
   }
 
   // A cleanup saves trimmed, with a known mode and a timeout in bounds.
@@ -351,6 +372,8 @@ TestCase {
     const d = draft([], "", "")
     d.stt.cleanup = { mode: "llm", model: " m ", timeout_ms: 50000 }
     compare(Draft.normalised(d).stt.cleanup, { mode: "llm", model: "m", timeout_ms: 30000 })
+    d.stt.cleanup = { mode: "local", model: "", timeout_ms: 1500 }
+    compare(Draft.normalised(d).stt.cleanup, { mode: "local", model: "", timeout_ms: 1500 })
     d.stt.cleanup = { mode: "other", model: "", timeout_ms: 5 }
     compare(Draft.normalised(d).stt.cleanup, { mode: "off", model: "", timeout_ms: 100 })
     delete d.stt.cleanup

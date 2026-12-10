@@ -32,6 +32,7 @@ toml = "1.1.6"
 tract-onnx = "0.23.8"
 unicode-normalization = "0.1.25"
 uuid = { version = "1.27.0", features = ["v4"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", features = ["process"] }

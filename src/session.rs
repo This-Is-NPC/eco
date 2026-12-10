@@ -16,6 +16,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::adapters::audio_file::WavFileSource;
 use crate::adapters::cleanup_llm::LlmTranscriptCleaner;
+use crate::adapters::cleanup_tract::TractTranscriptCleaner;
 use crate::adapters::control_socket::{Address, Clients, ControlSocket, Greeting};
 use crate::adapters::credentials::{self, CredentialError};
 use crate::adapters::diarizer_process::{self, Backlog, Diarized, Regions};
@@ -33,7 +34,9 @@ use crate::adapters::stt_openai::OpenAITranscriber;
 use crate::adapters::terminal::{Terminal, terminal};
 use crate::adapters::vad_silero::{SileroModel, SileroVad};
 use crate::adapters::webvtt;
-use crate::config::{self, Config, ConfigError, Key, ModelType, Resolved, SecretConfig};
+use crate::config::{
+    self, CleanupMode, Config, ConfigError, Key, ModelType, Resolved, SecretConfig,
+};
 use crate::domain::assistant::{
     Assistant, Cleanup, ContextSlot, Emit, Model, Reviewer, Setup, Translating,
 };
@@ -1022,6 +1025,8 @@ struct Rig {
     vad: SileroModel,
     diarizer: Diarizer,
     outages: Outages,
+    /// Where the on-device cleanup bundle lives.
+    cleanup_model: PathBuf,
 }
 
 /// Capture, transcribe and serve actions with one configuration until dropped.
@@ -1037,6 +1042,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         vad,
         diarizer,
         outages,
+        cleanup_model,
     } = rig;
     let devices = if replay.is_some() {
         Vec::new()
@@ -1109,7 +1115,7 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
                 .map(|model| &model.name),
         )
         .chain(config.translator("").map(|model| &model.name))
-        .chain(config.stt.cleanup.on().then_some(&config.stt.cleanup.model));
+        .chain((config.stt.cleanup.mode == CleanupMode::Llm).then_some(&config.stt.cleanup.model));
     let mut models: HashMap<String, Model> = HashMap::new();
     for name in used {
         let Some(registered) = config
@@ -1184,10 +1190,10 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
     // user chose no model for, which took the first usable one.
     let mut default_route = route(None);
     default_route["review"] = json!(config.reviewer.as_ref().map_or("", |r| &r.model));
-    default_route["cleanup"] = json!(if config.stt.cleanup.on() {
-        config.stt.cleanup.model.as_str()
-    } else {
-        ""
+    default_route["cleanup"] = json!(match config.stt.cleanup.mode {
+        CleanupMode::Off => "",
+        CleanupMode::Llm => config.stt.cleanup.model.as_str(),
+        CleanupMode::Local => "local",
     });
     default_route["automatic"] = json!(automatic);
     let reviewer = reviewer.and_then(|on| {
@@ -1243,9 +1249,26 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
             })
             .collect(),
     };
-    // What cleans each kept line, when the user turned it on and its model is had.
-    let cleanup = if config.stt.cleanup.on() {
-        models.get(&config.stt.cleanup.model).map(|model| {
+    // What cleans each kept line, when the user turned it on: the on-device
+    // tagger, or the chat model it names, if either can be had.
+    let protected = || -> Arc<[String]> { protected_terms(&config, &assistant).into() };
+    let cleanup = match config.stt.cleanup.mode {
+        CleanupMode::Off => None,
+        CleanupMode::Local => {
+            let timeout = Duration::from_millis(config.stt.cleanup.timeout_ms);
+            match TractTranscriptCleaner::load(&cleanup_model, timeout) {
+                Ok(cleaner) => Some(Cleanup {
+                    cleaner: Arc::new(cleaner),
+                    timeout,
+                    protected: protected(),
+                }),
+                Err(failure) => {
+                    problems.push(unavailable("cleanup.unavailable", "cleanup", &failure.0));
+                    None
+                }
+            }
+        }
+        CleanupMode::Llm => models.get(&config.stt.cleanup.model).map(|model| {
             let timeout = Duration::from_millis(config.stt.cleanup.timeout_ms);
             Cleanup {
                 cleaner: Arc::new(LlmTranscriptCleaner::new(
@@ -1254,11 +1277,9 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
                     timeout,
                 )),
                 timeout,
-                protected: protected_terms(&config, &assistant).into(),
+                protected: protected(),
             }
-        })
-    } else {
-        None
+        }),
     };
     let setup = Arc::new(Setup {
         model,
@@ -2955,6 +2976,7 @@ pub async fn run(
             vad,
             diarizer,
             outages,
+            cleanup_model: crate::adapters::cleanup_tract::model_dir(),
         },
         assistant,
         emit,
@@ -4280,6 +4302,7 @@ esac"#;
                 vad: vad(),
                 diarizer,
                 outages: Outages::default(),
+                cleanup_model: dir.path().join("cleanup-v3"),
             },
             assistant,
             emit,
@@ -6086,6 +6109,23 @@ esac"#;
                 .starts_with("context notes: ")
         );
         // A session still starts and is listed with what it would be transcribed by.
+        let id = d.start("Retro").await;
+        let events = d.line(&format!("session.show {id}")).await;
+        assert_eq!(said(&events), ["session_detail"]);
+    }
+
+    #[tokio::test]
+    async fn a_local_cleanup_without_its_model_is_told_and_the_rest_works() {
+        let mut raw = raw();
+        raw["stt"]["cleanup"] = json!({"mode": "local"});
+        let mut d = daemon(raw);
+        d.configured().await;
+        let problems = said(&d.events.lock().unwrap().clone());
+        assert!(
+            problems.iter().any(|code| code == "cleanup.unavailable"),
+            "{problems:?}"
+        );
+        // Capture, transcription and sessions go on without it.
         let id = d.start("Retro").await;
         let events = d.line(&format!("session.show {id}")).await;
         assert_eq!(said(&events), ["session_detail"]);

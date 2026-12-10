@@ -476,13 +476,19 @@ eco/
   one matches, the first rule that does is applied, and scanning goes on after
   what it wrote, so rules never cascade or loop. A saved config applies them at
   once.
-- **Cleanup:** `[stt.cleanup]` with `mode = "llm"` has a chat model clean each
-  finalized line after it is kept and shown, so capture and the transcript
-  never wait for it: fillers, stutters, false starts and spoken
-  self-corrections go, punctuation and capitalization are fixed, in the
-  language the line was said in. The model is `model`, or the first usable chat
-  model when it is empty; one line takes at most `timeout_ms` (default 1500,
-  100 to 30000). The cleaned line is checked against permanent vetoes before
+- **Cleanup:** `[stt.cleanup]` cleans each finalized line after it is kept and
+  shown, so capture and the transcript never wait for it: fillers, stutters,
+  false starts and spoken self-corrections go, punctuation and capitalization
+  are fixed. `mode = "llm"` asks a chat model, `model` or the first usable chat
+  model, in the language the line was said in. `mode = "local"` runs the
+  on-device `CleanupTaggerV3.1` span-CRF tagger through tract, English only: a
+  line whose language is not English is left as it was. Its bundle
+  (`cleanup_tagger_v3.int8.onnx`, `tokenizer.json`, `runtime.json`) is read
+  from the data directory's `models/cleanup-v3/` (§8), which `eco setup`
+  downloads, SHA-256 checked, only when the config asks for local cleanup.
+  One line takes at most `timeout_ms` (default 1500, 100 to 30000); a line
+  that fails or takes longer is kept as it was. The cleaned line is checked
+  against permanent vetoes before
   it replaces the line (a `TranscriptCleaner` port, in `src/ports.rs`): a
   candidate that is empty, much longer than the line, or that opens with a
   preamble is refused; so is one that loses a negation (`not`, `n't`, `no`,
@@ -495,7 +501,20 @@ eco/
   cleaned text is an `edited` record appended to the session log, like a user's
   correction, so the original line stays in the log. At most two lines are
   cleaned at once, and ending the session or saving the config cancels those
-  still waiting. `mode = "off"` (the default) cleans nothing.
+  still waiting. `mode = "off"` (the default) cleans nothing. The local
+  tagger (`src/domain/cleanup_crf.rs`, run by
+  `src/adapters/cleanup_tract.rs`) splits a line into lossless atoms of core
+  and separator, keeping URLs, emails and flags opaque, tokenizes each atom
+  with the bundle's byte-level BPE, and runs the ONNX tagger over overlapping
+  windows of at most 256 tokens, each window length compiled once and kept.
+  Its 15 action states are a CRF with hard structural transitions; a Viterbi
+  path's deletion spans survive only when their joint posterior reaches
+  `min_span_prob`, a span's posterior summed over every legal path, not a
+  product of token marginals. Surviving pairs are scored for punctuation
+  (the two 64-wide projections and three flags, 131 features over 9 classes,
+  each class taken only above its probability floor) and each atom for a case
+  edit, then rendered. `CleanupTaggerV3.1` is Apache-2.0, built on the
+  `jhu-clsp/ettin-encoder-32m` backbone.
 - **Transcribers:** each input is captured once, into a hub; a transcriber
   reads it for one model in one language — the model of a session's kind, in
   the session's language — and every recording session listening with the same
@@ -913,7 +932,7 @@ below is built in `src/paths.rs` (§15).
 | `~/.local/share/eco/sessions/index.json` | the session index: what eco knows of each log without reading it again (below); deleting it costs one slower listing | the daemon |
 | `~/.local/share/eco/people/<id>.json` | a person: name, color, voiceprints (§7.4) | the daemon |
 | `~/.local/share/eco/people/voices/<session>.json` | the voices of a session's diarized speakers (§7.3) | the daemon |
-| `~/.local/share/eco/models/` | the Silero VAD and WeSpeaker CAM++ models; a package that ships them (`share/eco/models`, §13) is read first | `eco setup` |
+| `~/.local/share/eco/models/` | the Silero VAD, WeSpeaker CAM++ and cleanup-v3 (`cleanup-v3/`) models; a package that ships them (`share/eco/models`, §13) is read first for the first two | `eco setup` |
 | `~/.local/state/eco/update.json` | the last check for a release that GitHub answered (§13): `checked_at` (Unix seconds), `latest` (the tag's version) and `notes` (the release page) | the daemon |
 | `$XDG_RUNTIME_DIR/eco.sock` | the socket (§10) | the daemon |
 | `$XDG_RUNTIME_DIR/eco.token` | the token for this run: the windows' (§9), and on Windows every client's admission (§10), `0600`, removed when the daemon exits | the daemon |
@@ -1038,8 +1057,8 @@ to = "Kubernetes"                           # what it is written as
 # whole_word = true                         # default: never inside a longer word
 
 [stt.cleanup]                               # optional: tidies kept lines afterwards
-mode = "off"                                # "off", or "llm": a chat model cleans each line
-# model = "gemini"                          # a chat model; the default chat model when absent
+mode = "off"                                # "off", "local" (on device, English) or "llm" (a chat model)
+# model = "gemini"                          # a chat model for "llm"; the default chat model when absent
 # timeout_ms = 1500                         # per line, 100 to 30000; a slower line is kept as it was
 
 [llm]

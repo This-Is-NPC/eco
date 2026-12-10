@@ -117,6 +117,9 @@ pub enum CleanupMode {
     /// Lines are kept as transcription wrote them.
     #[default]
     Off,
+    /// The on-device tagger removes fillers and stutters and fixes punctuation,
+    /// in English only.
+    Local,
     /// A chat model removes fillers and stutters and fixes punctuation.
     Llm,
 }
@@ -135,7 +138,7 @@ fn is_default_cleanup_timeout(ms: &u64) -> bool {
     *ms == DEFAULT_CLEANUP_TIMEOUT_MS
 }
 
-/// The cleanup of finalized lines: whether it runs, with which chat model, and
+/// The cleanup of finalized lines: how it runs, with which chat model, and
 /// how long one line may take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,11 +157,6 @@ pub struct CleanupConfig {
 }
 
 impl CleanupConfig {
-    /// Whether a cleaner runs with this.
-    pub fn on(&self) -> bool {
-        self.mode == CleanupMode::Llm
-    }
-
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -1031,7 +1029,8 @@ impl Config {
         if !CLEANUP_TIMEOUT_MS.contains(&cleanup.timeout_ms) {
             return fail("cleanup timeout is between 100 and 30000 ms");
         }
-        if !cleanup.model.is_empty() && unknown(&cleanup.model) {
+        if cleanup.mode == CleanupMode::Llm && !cleanup.model.is_empty() && unknown(&cleanup.model)
+        {
             return fail("cleanup must name a registered chat model");
         }
         let names: Vec<&String> = self.participants.iter().map(|p| &p.name).collect();
@@ -2137,7 +2136,7 @@ mod tests {
                 timeout_ms: 2500,
             }
         );
-        assert!(config.stt.cleanup.on());
+        assert_eq!(config.stt.cleanup.mode, CleanupMode::Llm);
         assert_eq!(from_old(config.to_value()).unwrap(), config);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
@@ -2164,9 +2163,17 @@ mod tests {
         }
         let error = error_of(with(
             "stt",
-            json!({"model": "whisper", "cleanup": {"mode": "local"}}),
+            json!({"model": "whisper", "cleanup": {"mode": "cloud"}}),
         ));
         assert!(error.contains("unknown variant"), "{error}");
+        // Local runs on device and needs no chat model at all.
+        let local = from_old(with(
+            "stt",
+            json!({"model": "whisper", "cleanup": {"mode": "local"}}),
+        ))
+        .unwrap();
+        assert_eq!(local.stt.cleanup.mode, CleanupMode::Local);
+        assert_eq!(from_old(local.to_value()).unwrap(), local);
         let error = error_of(with(
             "stt",
             json!({"model": "whisper", "cleanup": {"regex": true}}),

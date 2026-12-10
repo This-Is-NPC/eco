@@ -1053,3 +1053,60 @@ and the disabled models moved out of `src/presets.rs`.
 | `src/config.rs` | 99.87% (2 of 1596) | 99.88% (2 of 1645) | as before: the closing line of `write_atomically`; the summary counts one more line than the line view shows. |
 | `src/session.rs` | 97.21% (153 of 5480) | 97.25% (153 of 5557) | as in the section above. |
 | `src/session/model_test.rs` | 99.26% (2 of 272) | 99.26% (2 of 272) | as in the section above. |
+
+## On-device transcript cleanup (2026-12-10)
+
+`CleanupTaggerV3.1` (Anomaly Hex, Apache-2.0, the `jhu-clsp/ettin-encoder-32m`
+backbone) runs in the daemon through tract 0.23.8, from the
+`HexCleanupTagger-3-onnx.zip` release: 26,975,342 bytes, SHA-256
+`e8e468e3e36b45a0c62f6aab136a49ecb0de451e43690f02bffe5303140c42ce`;
+`cleanup_tagger_v3.int8.onnx` is 32,565,924 bytes, `tokenizer.json` 3,584,171
+and `runtime.json` 57,391.
+
+Measured on the Omarchy laptop by the ignored
+`the_real_bundle_cleans_english_and_keeps_other_languages` test in
+`src/adapters/cleanup_tract/tests.rs`, on the downloaded bundle, 20 runs per
+line after one warm run, in the debug test build (dependencies at
+`opt-level = 3`). Each window length compiles its tract plan once and keeps it:
+the first line after load takes 0.4 to 0.5 s, the compile of the 32-token plan
+included.
+
+| Atoms | p50 | p95 |
+|---|---|---|
+| 12 | 25.4 ms | 42.9 ms |
+| 38 | 85.9 ms | 196.9 ms |
+| 199 | 314.4 ms | 369.9 ms |
+
+A second run of the same test measured p50 23.7, 81.7 and 261.4 ms: p50 moves
+little between runs, p95 follows the machine's load. The test process peaked
+at 164 to 187 MB RSS (`VmHWM`), the bundle and every compiled plan included.
+The 12-atom line fits one 32-token window; the 199-atom line covers several
+windows.
+
+Renditions of the same test:
+
+| Raw | Cleaned |
+|---|---|
+| Um, I think, like, we should ship v2.1 without, uh, breaking src/main.rs. | I think, we should ship v2.1 without breaking src/main.rs. |
+| So, uh, we was going to, going to send the notes at two thirty, actually let's meet tomorrow. | So going to send the notes at two thirty, actually let's meet tomorrow. |
+| I mean, the the issue is, is that the API returns 42 items, not 24. | I mean, the the issue is that the API returns 42 items, not 24. |
+| It was like super flaky, and she was like we should wait. | It was like super flaky, and she was like we should wait. |
+| Can you, um, open the file at /usr/bin/eco with --verbose? | Can you open the file at /usr/bin/eco with --verbose? |
+
+`v2.1`, `42`, `24`, `/usr/bin/eco`, `--verbose` and `src/main.rs` survive; `pt`,
+`ja` and `es` lines come back byte-identical without the tagger running.
+
+Coverage, measured on Linux with `cargo llvm-cov --lib --summary-only` (the unit
+tests only; the real bundle is not in the repository): `src/domain/cleanup_crf.rs`
+is 100.00% of lines (960) and `src/adapters/cleanup_tract.rs` 86.69% (80 of 601
+without a test). The lines without a test are what only the real bundle
+reaches: the ONNX load and its error conversion (`TractTranscriptCleaner::load`'s
+success path, `TractRunner::plan`, the inference in `TractRunner::run` and its
+arm for a head of the wrong width); `install`, the wrapper with the pinned URL
+over the tested `install_from`; and defensive arms a pinned, well-formed bundle
+never takes (a tokenizer missing a byte, a malformed merge, a non-finite
+`keep_bias`, serde's `use_regex` default). The tokenizer, the windows and their
+stitching, the runtime validation, the download and the whole decoder are
+tested. In `src/session.rs`, the arm that builds a local cleaner from a present
+bundle is the same kind of line; the missing-model arm is tested and reports
+`cleanup.unavailable`.

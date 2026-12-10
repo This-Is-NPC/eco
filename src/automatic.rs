@@ -28,8 +28,8 @@ pub fn missing(model: &Resolved) -> Option<&str> {
 }
 
 /// The roles whose model the user chose none for, so `filled` fills them:
-/// "transcription", "chat", "translation", "review" and, while cleanup is on,
-/// "cleanup".
+/// "transcription", "chat", "translation", "review" and, while chat-model
+/// cleanup is on, "cleanup".
 pub fn roles(config: &Config) -> Vec<&'static str> {
     let empty = |model: &str| model.is_empty();
     [
@@ -196,12 +196,20 @@ mod tests {
         );
         assert_eq!(filled(&own).stt.cleanup.model, "chat-a");
         value["stt"]["cleanup"] = json!({"mode": "off"});
-        let off = config(value);
+        let off = config(value.clone());
         assert_eq!(
             roles(&off),
             ["transcription", "chat", "translation", "review"]
         );
         assert!(filled(&off).stt.cleanup.model.is_empty());
+        // Local cleanup needs no chat model, so it fills no role.
+        value["stt"]["cleanup"] = json!({"mode": "local"});
+        let local = config(value);
+        assert_eq!(
+            roles(&local),
+            ["transcription", "chat", "translation", "review"]
+        );
+        assert!(filled(&local).stt.cleanup.model.is_empty());
     }
 
     #[test]

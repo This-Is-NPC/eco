@@ -5,22 +5,25 @@ import Eco.Core
 import Eco.Kit
 
 // CleanupDialog edits what finalized lines are cleaned with after
-// transcription: off, or a chat model that removes fillers and stutters,
-// fixes punctuation and keeps every number, negation, name and code, within
-// a time limit. SAVED hands the settings on; the section saves them.
+// transcription: off, the on-device tagger, or a chat model that removes
+// fillers and stutters, fixes punctuation and keeps every number, negation,
+// name and code, within a time limit. SAVED hands the settings on; the
+// section saves them.
 ModalDialog {
   id: dialog
 
   property var cleanup: ({ mode: "off", model: "", timeout_ms: 1500 })
   property var models: []
-  readonly property bool on: cleanup.mode === "llm"
+  readonly property bool on: cleanup.mode !== "off"
+  readonly property bool llm: cleanup.mode === "llm"
   signal saved(var cleanup)
 
   // Opens on `current`, a copy: what is changed here is not until SAVED.
   function ask(current, chatModels) {
     const given = current || {}
+    const mode = ["off", "local", "llm"].includes(given.mode) ? given.mode : "off"
     cleanup = {
-      mode: given.mode === "llm" ? "llm" : "off",
+      mode: mode,
       model: given.model || "",
       timeout_ms: given.timeout_ms || 1500
     }
@@ -50,15 +53,15 @@ ModalDialog {
       PickRow {
         Layout.fillWidth: true
         text: I18n.t("settings.cleanup_mode")
-        options: ["off", "llm"]
+        options: ["off", "local", "llm"]
         current: dialog.cleanup.mode
-        describe: mode => mode === "llm" ? I18n.t("settings.cleanup_llm") : I18n.t("settings.cleanup_off")
+        describe: mode => mode === "llm" ? I18n.t("settings.cleanup_llm") : mode === "local" ? I18n.t("settings.cleanup_local") : I18n.t("settings.cleanup_off")
         onPicked: mode => dialog.cleanup = Object.assign({}, dialog.cleanup, { mode: mode })
       }
 
       PickRow {
         Layout.fillWidth: true
-        visible: dialog.on
+        visible: dialog.llm
         text: I18n.t("settings.cleanup_model")
         options: ["", ...dialog.models]
         current: dialog.cleanup.model
