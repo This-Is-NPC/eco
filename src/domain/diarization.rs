@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 
 use crate::domain::linkage::cluster;
-use crate::ports::{EmbeddingError, SAMPLE_RATE, SpeakerEmbedder, Word};
+use crate::ports::{EmbeddingError, SAMPLE_RATE, SpeakerEmbedder, SpeechSegmenter, Voices, Word};
 
 const WINDOW: usize = SAMPLE_RATE as usize * 3 / 2;
 const HOP: usize = WINDOW / 2;
@@ -29,8 +29,15 @@ const RECENT: f64 = 300.0;
 const REACH: f64 = 4.0 * 3600.0;
 /// A span shorter than this, in seconds, is rounding.
 const EPSILON: f64 = 1e-6;
+/// How far from an overlap a clean window may be for its speaker to count as
+/// one of the overlap's: within the model's 10 s window, whose slots keep
+/// their numbers.
+const NEAR: f64 = 5.0;
 /// Lines of a live input that wait, at most, for the diarizer to reach them.
 const WAITING: usize = 256;
+/// At most this share of a window may hold two speakers for it to count as
+/// one speaker's.
+const CLEAN_OVERLAP: f64 = 0.25;
 
 /// Stretches of the recording, in seconds, said by one speaker.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,14 +94,29 @@ struct Window {
     start: f64,
     end: f64,
     embedding: Vec<f32>,
+    /// The local slot of the one speaker it holds; `None` when it holds more.
+    slot: Option<u8>,
 }
 
-/// A speech region: where it is in the recording, in seconds, and its windows
-/// (none when it is too short to embed).
+/// A speech region: where it is in the recording, in seconds, its windows
+/// (none when it is too short to embed), and the stretches two speakers share.
 pub struct Region {
     start: f64,
     end: f64,
     windows: Vec<Window>,
+    overlaps: Vec<Voices>,
+}
+
+/// Seconds between the centre of `window` and `[start, end)`, 0 inside it.
+fn distance(window: &Window, start: f64, end: f64) -> f64 {
+    let centre = (window.start + window.end) / 2.0;
+    if centre < start {
+        start - centre
+    } else if centre > end {
+        centre - end
+    } else {
+        0.0
+    }
 }
 
 impl Region {
@@ -106,12 +128,14 @@ impl Region {
                 start,
                 end,
                 embedding,
+                slot: Some(1),
             })
             .collect();
         Self {
             start,
             end,
             windows,
+            overlaps: Vec::new(),
         }
     }
 
@@ -121,16 +145,31 @@ impl Region {
             start: w.start + by,
             end: w.end + by,
             embedding: w.embedding.clone(),
+            slot: w.slot,
         });
         Self {
             start: self.start + by,
             end: self.end + by,
             windows: windows.collect(),
+            overlaps: self
+                .overlaps
+                .iter()
+                .map(|voice| Voices {
+                    start: voice.start + by,
+                    end: voice.end + by,
+                    ..*voice
+                })
+                .collect(),
         }
     }
 
     pub fn span(&self) -> (f64, f64) {
         (self.start, self.end)
+    }
+
+    /// The stretches holding two speakers at once, in seconds.
+    pub fn overlaps(&self) -> &[Voices] {
+        &self.overlaps
     }
 
     /// Each window's span in seconds and its embedding (unit length).
@@ -158,9 +197,66 @@ fn window_starts(len: usize) -> Vec<usize> {
     starts
 }
 
-/// Embed the speech region `pcm`, which starts `start` seconds into the recording.
+/// The bits of a slot mask, one at a time.
+fn bits(mask: u8) -> impl Iterator<Item = u8> {
+    (0..8)
+        .map(|bit| 1u8 << bit)
+        .filter(move |bit| mask & bit != 0)
+}
+
+/// The longest stretch of `[start, end)`, in seconds from the region's start,
+/// where exactly one speaker talks, with that speaker's slot.
+fn cleanest(voices: &[Voices], start: f64, end: f64) -> Option<(f64, f64, u8)> {
+    voices
+        .iter()
+        .filter(|voice| voice.count == 1 && voice.slots.count_ones() == 1)
+        .map(|voice| (voice.start.max(start), voice.end.min(end), voice.slots))
+        .filter(|(from, to, _)| to > from)
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+}
+
+/// The one slot that talks over most of `[start, end)`, in seconds from the
+/// region's start, when it holds one speaker: no overlap, and no second slot
+/// talking for long. A window holding two would pollute the voice it embeds.
+fn slot_of(voices: &[Voices], start: f64, end: f64) -> Option<u8> {
+    let length = end - start;
+    if length <= 0.0 {
+        return None;
+    }
+    let mut times: BTreeMap<u8, f64> = BTreeMap::new();
+    let mut overlap = 0.0;
+    for voice in voices {
+        let shared = (voice.end.min(end) - voice.start.max(start)).max(0.0);
+        if shared == 0.0 {
+            continue;
+        }
+        match voice.count {
+            0 => {}
+            1 => {
+                for bit in bits(voice.slots) {
+                    *times.entry(bit).or_default() += shared;
+                }
+            }
+            _ => overlap += shared,
+        }
+    }
+    if overlap > CLEAN_OVERLAP * length {
+        return None;
+    }
+    let mut ranked: Vec<(u8, f64)> = times.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (slot, most) = *ranked.first()?;
+    let second = ranked.get(1).map_or(0.0, |next| next.1);
+    (most >= 0.5 * length && second <= CLEAN_OVERLAP * length).then_some(slot)
+}
+
+/// Embed the speech region `pcm`, which starts `start` seconds into the
+/// recording. With a `segmenter`, a window holding two speakers at once is
+/// embedded from the longest clean stretch in it, or not at all when none is
+/// long enough: the voices an overlap would pollute stay clean.
 pub fn region(
     embedder: &dyn SpeakerEmbedder,
+    segmenter: Option<&dyn SpeechSegmenter>,
     start: f64,
     pcm: &[i16],
 ) -> Result<Region, EmbeddingError> {
@@ -170,36 +266,92 @@ pub fn region(
             start,
             end,
             windows: Vec::new(),
+            overlaps: Vec::new(),
         });
     }
+    let voices = match segmenter {
+        Some(segmenter) => Some(segmenter.voices(pcm).map_err(|e| EmbeddingError(e.0))?),
+        None => None,
+    };
+    let overlaps: Vec<Voices> = voices
+        .iter()
+        .flatten()
+        .filter(|voice| voice.count >= 2)
+        .map(|voice| Voices {
+            start: start + voice.start,
+            end: start + voice.end,
+            ..*voice
+        })
+        .collect();
     let starts = window_starts(pcm.len());
-    let embeddings: Vec<Vec<f32>> = starts
-        .par_iter()
-        .map(|&at| embedder.embed(&pcm[at..pcm.len().min(at + WINDOW)]))
-        .collect::<Result<_, _>>()?;
     // Each window speaks for the stretch nearer its centre than its neighbours'.
     let centres: Vec<f64> = starts
         .iter()
         .map(|&at| start + seconds(at + WINDOW.min(pcm.len()) / 2))
         .collect();
+    let spans: Vec<(f64, f64)> = (0..starts.len())
+        .map(|index| {
+            (
+                match index {
+                    0 => start,
+                    _ => (centres[index - 1] + centres[index]) / 2.0,
+                },
+                centres
+                    .get(index + 1)
+                    .map_or(end, |next| (centres[index] + next) / 2.0),
+            )
+        })
+        .collect();
+    // The samples each window is embedded from, and the slot of the one voice
+    // they hold, if they hold one.
+    let clips: Vec<(usize, usize, Option<u8>)> = spans
+        .iter()
+        .zip(&starts)
+        .map(|(&(from, to), &at)| {
+            let whole = (at, pcm.len().min(at + WINDOW));
+            let Some(voices) = &voices else {
+                return (whole.0, whole.1, Some(1));
+            };
+            if let Some(slot) = slot_of(voices, from - start, to - start) {
+                return (whole.0, whole.1, Some(slot));
+            }
+            match cleanest(voices, from - start, to - start) {
+                Some((a, b, slot)) => {
+                    let (a, b) = (
+                        (a * f64::from(SAMPLE_RATE)) as usize,
+                        (b * f64::from(SAMPLE_RATE)) as usize,
+                    );
+                    let clip = (whole.0.max(a), whole.1.min(b));
+                    if clip.1 - clip.0 >= MIN_CLIP {
+                        (clip.0, clip.1, Some(slot))
+                    } else {
+                        (whole.0, whole.1, None)
+                    }
+                }
+                None => (whole.0, whole.1, None),
+            }
+        })
+        .collect();
+    let embeddings: Vec<Vec<f32>> = clips
+        .par_iter()
+        .map(|&(from, to, _)| embedder.embed(&pcm[from..to]))
+        .collect::<Result<_, _>>()?;
     let windows = embeddings
         .into_iter()
-        .enumerate()
-        .map(|(index, embedding)| Window {
-            start: match index {
-                0 => start,
-                _ => (centres[index - 1] + centres[index]) / 2.0,
-            },
-            end: centres
-                .get(index + 1)
-                .map_or(end, |next| (centres[index] + next) / 2.0),
+        .zip(spans)
+        .zip(clips)
+        .map(|((embedding, (from, to)), (_, _, slot))| Window {
+            start: from,
+            end: to,
             embedding: normalized(embedding),
+            slot,
         })
         .collect();
     Ok(Region {
         start,
         end,
         windows,
+        overlaps,
     })
 }
 
@@ -468,8 +620,8 @@ impl Speakers {
         merged
     }
 
-    /// Keep the runs of windows of one speaker in `region`, whose windows were
-    /// said by `speakers`, and forget the stretches past the reach.
+    /// Keep the runs of windows of one speaker in `region`, and forget the
+    /// stretches past the reach.
     fn keep_stretches(&mut self, region: &Region, speakers: impl Iterator<Item = usize>) {
         let first = self.stretches.len();
         for (window, speaker) in region.windows.iter().zip(speakers) {
@@ -660,7 +812,10 @@ impl Speakers {
     }
 
     /// Hear one region: each window goes to a speaker, speakers that came
-    /// together are joined, and the region's turns are told.
+    /// together are joined, and the region's turns are told. A window holding
+    /// two speakers is embedded from the cleanest stretch in it, and the other
+    /// speaker the model names over the shared stretch is told again on top of
+    /// the first, so an overlap loses neither voice.
     pub fn hear(&mut self, region: &Region) -> Update {
         let assigned: Vec<usize> = region
             .windows
@@ -680,31 +835,84 @@ impl Speakers {
             }
             speaker
         };
+        let mut extra: Vec<Turn> = Vec::new();
+        for overlap in region.overlaps() {
+            let here = region
+                .windows
+                .iter()
+                .zip(&assigned)
+                .filter(|(window, _)| window.start <= overlap.start)
+                .map(|(_, &speaker)| speaker)
+                .next_back();
+            let Some(here) = here else { continue };
+            // Each local slot is the speaker of the nearest window that heard
+            // that slot alone.
+            let mut mapped: Vec<usize> = Vec::new();
+            for bit in bits(overlap.slots) {
+                let near = region
+                    .windows
+                    .iter()
+                    .zip(&assigned)
+                    .filter(|(window, _)| window.slot.is_some_and(|slot| slot & bit != 0))
+                    .min_by(|(a, _), (b, _)| {
+                        distance(a, overlap.start, overlap.end).total_cmp(&distance(
+                            b,
+                            overlap.start,
+                            overlap.end,
+                        ))
+                    });
+                if let Some((window, &speaker)) = near
+                    && distance(window, overlap.start, overlap.end) <= NEAR
+                {
+                    mapped.push(speaker);
+                }
+            }
+            let other = mapped
+                .contains(&here)
+                .then(|| mapped.into_iter().find(|&speaker| speaker != here))
+                .flatten();
+            let Some(other) = other else { continue };
+            let after = region
+                .windows
+                .iter()
+                .zip(&assigned)
+                .filter(|(window, _)| window.end >= overlap.end)
+                .map(|(_, &speaker)| speaker)
+                .next();
+            // The next speaker heard must be it: a clean handoff, not a guess.
+            if after == Some(other) {
+                let turn = Turn {
+                    start: overlap.start,
+                    end: overlap.end,
+                    speaker: now(other),
+                };
+                match extra.last_mut() {
+                    Some(last)
+                        if last.speaker == turn.speaker && turn.start - last.end < EPSILON =>
+                    {
+                        last.end = turn.end;
+                    }
+                    _ => extra.push(turn),
+                }
+            }
+        }
         self.last = assigned.last().copied().or(self.last).map(now);
         self.heard = region.end;
         self.keep_stretches(region, assigned.iter().map(|&speaker| now(speaker)));
-        let spans: Vec<(f64, f64, usize)> = if region.windows.is_empty() {
-            let last = self.last.map(|speaker| (region.start, region.end, speaker));
-            last.into_iter().collect()
-        } else {
-            let windows = region.windows.iter().zip(&assigned);
-            windows
-                .map(|(w, &speaker)| (w.start, w.end, now(speaker)))
-                .collect()
-        };
-        let mut turns: Vec<Turn> = Vec::new();
-        for (start, end, speaker) in spans {
-            match turns.last_mut() {
-                Some(last) if last.speaker == speaker && start - last.end < 1e-6 => {
-                    last.end = last.end.max(end);
-                }
-                _ => turns.push(Turn {
-                    start,
-                    end,
+        let mut turns = if region.windows.is_empty() {
+            self.last
+                .map(|speaker| Turn {
+                    start: region.start,
+                    end: region.end,
                     speaker,
-                }),
-            }
-        }
+                })
+                .into_iter()
+                .collect()
+        } else {
+            Self::turns_of(region, &assigned, &now)
+        };
+        turns.extend(extra);
+        turns.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.end.total_cmp(&a.end)));
         let mut changed: BTreeSet<usize> = assigned.iter().map(|&speaker| now(speaker)).collect();
         changed.extend(merged.iter().map(|&(_, kept)| now(kept)));
         let voices = changed
@@ -719,25 +927,51 @@ impl Speakers {
             moved: Vec::new(),
         }
     }
+
+    /// The turns of `speakers`, one per run, a run lasting to the last window
+    /// of it (windows overlap each other).
+    fn turns_of(region: &Region, speakers: &[usize], now: &impl Fn(usize) -> usize) -> Vec<Turn> {
+        let mut turns: Vec<Turn> = Vec::new();
+        for (window, &speaker) in region.windows.iter().zip(speakers) {
+            let speaker = now(speaker);
+            match turns.last_mut() {
+                Some(last) if last.speaker == speaker && window.start - last.end < EPSILON => {
+                    last.end = last.end.max(window.end);
+                }
+                _ => turns.push(Turn {
+                    start: window.start,
+                    end: window.end,
+                    speaker,
+                }),
+            }
+        }
+        turns
+    }
 }
 
 /// Embeds each speech region as it arrives and tells whose voice it is.
 pub struct Diarizer<'a> {
     embedder: &'a dyn SpeakerEmbedder,
+    segmenter: Option<&'a dyn SpeechSegmenter>,
     speakers: Speakers,
 }
 
 impl<'a> Diarizer<'a> {
-    pub fn new(embedder: &'a dyn SpeakerEmbedder, clustering: Clustering) -> Self {
+    pub fn new(
+        embedder: &'a dyn SpeakerEmbedder,
+        segmenter: Option<&'a dyn SpeechSegmenter>,
+        clustering: Clustering,
+    ) -> Self {
         Self {
             embedder,
+            segmenter,
             speakers: Speakers::new(clustering),
         }
     }
 
     /// Hear the speech region `pcm`, which starts `start` seconds into the recording.
     pub fn add(&mut self, start: f64, pcm: &[i16]) -> Result<Update, EmbeddingError> {
-        let region = region(self.embedder, start, pcm)?;
+        let region = region(self.embedder, self.segmenter, start, pcm)?;
         Ok(self.speakers.hear(&region))
     }
 
@@ -1213,6 +1447,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::SegmentationError;
 
     /// A voice is the sign of the samples: positive clips are one speaker,
     /// negative another, silence a third.
@@ -1238,7 +1473,7 @@ mod tests {
         let embedder = BySign;
         clips
             .iter()
-            .map(|(start, pcm)| region(&embedder, *start, pcm).unwrap())
+            .map(|(start, pcm)| region(&embedder, None, *start, pcm).unwrap())
             .collect()
     }
 
@@ -1251,6 +1486,85 @@ mod tests {
         Region::new(start, start + voices.len() as f64, windows.collect())
     }
 
+    /// One speaker, then two, then one: 1.5 s, 1 s of overlap, 1.5 s.
+    struct TwoInTheMiddle;
+
+    impl SpeechSegmenter for TwoInTheMiddle {
+        fn voices(&self, pcm: &[i16]) -> Result<Vec<Voices>, SegmentationError> {
+            let end = pcm.len() as f64 / f64::from(SAMPLE_RATE);
+            Ok(vec![
+                Voices {
+                    start: 0.0,
+                    end: 1.5,
+                    count: 1,
+                    slots: 1,
+                },
+                Voices {
+                    start: 1.5,
+                    end: 2.5,
+                    count: 2,
+                    slots: 3,
+                },
+                Voices {
+                    start: 2.5,
+                    end,
+                    count: 1,
+                    slots: 2,
+                },
+            ])
+        }
+    }
+
+    #[test]
+    fn an_overlapped_window_is_embedded_clean_and_tells_both_speakers() {
+        let mut pcm = speech(100, 2.0);
+        pcm.extend(speech(-100, 2.0));
+        let heard = region(&BySign, Some(&TwoInTheMiddle), 0.0, &pcm).unwrap();
+        let clean: Vec<bool> = heard.windows.iter().map(|w| w.slot.is_some()).collect();
+        assert_eq!(clean, [true, false, false, true, true]);
+        let mut speakers = Speakers::new(Clustering::default());
+        let update = speakers.hear(&heard);
+        // The mixed middle made no voice of its own.
+        assert_eq!(update.voices.len(), 2);
+        assert!(
+            update
+                .voices
+                .iter()
+                .all(|(_, voice)| dot(voice, &normalized(vec![0.0, 1.0, 0.0])) < 0.5)
+        );
+        // Both speakers are told over the overlap: a turn of each at one time.
+        let turns = &update.turns;
+        let together = turns.iter().any(|a| {
+            turns
+                .iter()
+                .any(|b| b.speaker != a.speaker && b.start < a.end && a.start < b.end)
+        });
+        assert!(together, "{turns:?}");
+        let covered: f64 = turns.iter().map(|t| t.end - t.start).sum();
+        assert!(covered >= 4.0, "{turns:?}");
+    }
+
+    #[test]
+    fn a_region_with_no_clean_window_is_still_told() {
+        struct AllOverlap;
+        impl SpeechSegmenter for AllOverlap {
+            fn voices(&self, pcm: &[i16]) -> Result<Vec<Voices>, SegmentationError> {
+                Ok(vec![Voices {
+                    start: 0.0,
+                    end: pcm.len() as f64 / f64::from(SAMPLE_RATE),
+                    count: 2,
+                    slots: 3,
+                }])
+            }
+        }
+        let mut speakers = Speakers::new(Clustering::default());
+        speakers.hear(&windows(0.0, &[&[1.0, 0.0]]));
+        let heard = region(&BySign, Some(&AllOverlap), 1.0, &speech(-100, 2.0)).unwrap();
+        let update = speakers.hear(&heard);
+        let covered: f64 = update.turns.iter().map(|turn| turn.end - turn.start).sum();
+        assert!((covered - 2.0).abs() < 1e-6, "{:?}", update.turns);
+    }
+
     #[test]
     fn a_region_shifted_moves_its_windows_and_keeps_their_voices() {
         let region = windows(2.0, &[&[1.0, 0.0], &[0.0, 1.0]]);
@@ -1260,6 +1574,132 @@ mod tests {
         assert_eq!(at, [(102.0, 103.0), (103.0, 104.0)]);
         assert_eq!(later.windows[1].embedding, region.windows[1].embedding);
         assert_eq!(region.span(), (2.0, 4.0));
+        let shared = Region {
+            overlaps: vec![Voices {
+                start: 2.5,
+                end: 3.5,
+                count: 2,
+                slots: 3,
+            }],
+            ..region
+        };
+        assert_eq!(shared.shifted(10.0).overlaps()[0].start, 12.5);
+        assert_eq!(shared.shifted(10.0).overlaps()[0].end, 13.5);
+    }
+
+    /// Windows A, B and D over one another, with overlap runs between them.
+    fn handoff() -> Region {
+        let voice = |x: f32, y: f32| normalized(vec![x, y]);
+        let window = |start: f64, end: f64, slot: u8, x: f32, y: f32| Window {
+            start,
+            end,
+            embedding: voice(x, y),
+            slot: Some(slot),
+        };
+        let overlap = |start: f64, end: f64, slots: u8| Voices {
+            start,
+            end,
+            count: 2,
+            slots,
+        };
+        Region {
+            start: 0.0,
+            end: 4.0,
+            windows: vec![
+                window(0.0, 1.5, 1, 1.0, 0.0),
+                window(1.0, 2.0, 2, 0.0, 1.0),
+                window(3.0, 4.0, 4, 0.6, 0.8),
+            ],
+            overlaps: vec![
+                overlap(1.2, 1.3, 3),
+                overlap(1.3, 1.4, 3),
+                // The slots map to B and D, but the next speaker heard is A.
+                overlap(1.5, 1.6, 6),
+            ],
+        }
+    }
+
+    #[test]
+    fn an_overlap_tells_the_other_anchored_speaker_once_for_its_runs() {
+        let mut speakers = Speakers::new(Clustering::default());
+        let update = speakers.hear(&handoff());
+        let extras: Vec<Turn> = update
+            .turns
+            .iter()
+            .filter(|turn| turn.speaker == 0 && turn.start >= 1.2)
+            .cloned()
+            .collect();
+        // The two overlap runs are one turn of the other anchored speaker.
+        assert_eq!(
+            extras,
+            [Turn {
+                start: 1.2,
+                end: 1.4,
+                speaker: 0
+            }]
+        );
+        // The last run maps to D, but the next speaker heard is not it.
+        assert!(
+            update
+                .turns
+                .iter()
+                .all(|turn| turn.speaker != 2 || turn.start >= 3.0)
+        );
+    }
+
+    #[test]
+    fn a_window_holding_two_speakers_embeds_the_longer_one() {
+        struct TwoInAWindow;
+        impl SpeechSegmenter for TwoInAWindow {
+            fn voices(&self, pcm: &[i16]) -> Result<Vec<Voices>, SegmentationError> {
+                let end = pcm.len() as f64 / f64::from(SAMPLE_RATE);
+                Ok(vec![
+                    Voices {
+                        start: 0.0,
+                        end: 0.8,
+                        count: 1,
+                        slots: 1,
+                    },
+                    Voices {
+                        start: 0.8,
+                        end,
+                        count: 1,
+                        slots: 2,
+                    },
+                ])
+            }
+        }
+        let mut pcm = speech(100, 0.8);
+        pcm.extend(speech(-100, 2.2));
+        let heard = region(&BySign, Some(&TwoInAWindow), 0.0, &pcm).unwrap();
+        // The first window hears both, and keeps the longer, first voice.
+        assert_eq!(heard.windows[0].slot, Some(1));
+        assert!(
+            dot(
+                &heard.windows[0].embedding,
+                &normalized(vec![1.0, 0.1, 0.0])
+            ) > 0.99
+        );
+    }
+
+    #[test]
+    fn a_distance_to_a_span_is_zero_inside_and_grows_outside() {
+        let window = |start: f64, end: f64| Window {
+            start,
+            end,
+            embedding: Vec::new(),
+            slot: None,
+        };
+        assert_eq!(distance(&window(1.0, 2.0), 0.0, 1.5), 0.0);
+        assert_eq!(distance(&window(1.0, 2.0), 2.0, 4.0), 0.5);
+        assert_eq!(distance(&window(3.0, 4.0), 0.0, 1.0), 2.5);
+    }
+
+    #[test]
+    fn no_voices_hold_no_slot() {
+        assert_eq!(slot_of(&[], 0.0, 1.0), None);
+        assert_eq!(cleanest(&[], 0.0, 1.0), None);
+        assert_eq!(slot_of(&[], 1.0, 1.0), None);
     }
 
     fn rounded(turns: &[Turn]) -> Vec<(f64, f64, usize)> {
@@ -1316,7 +1756,7 @@ mod tests {
     #[test]
     fn each_region_is_told_as_it_is_heard() {
         let embedder = BySign;
-        let mut diarizer = Diarizer::new(&embedder, Clustering::default());
+        let mut diarizer = Diarizer::new(&embedder, None, Clustering::default());
         let first = diarizer.add(1.0, &speech(100, 2.0)).unwrap();
         assert_eq!(first.end, 3.0);
         assert_eq!(rounded(&first.turns), [(1.0, 3.0, 0)]);
@@ -1337,7 +1777,7 @@ mod tests {
     #[test]
     fn a_short_region_before_any_voice_has_no_speaker() {
         let embedder = BySign;
-        let mut diarizer = Diarizer::new(&embedder, Clustering::default());
+        let mut diarizer = Diarizer::new(&embedder, None, Clustering::default());
         let short = diarizer.add(0.0, &speech(100, 0.2)).unwrap();
         assert!(short.turns.is_empty());
         let Diarization { turns, voices } = diarize(

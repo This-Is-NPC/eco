@@ -200,8 +200,13 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Print a session's transcript as WebVTT, e.g. `eco export <id> > session.vtt`.
-    Export { id: String },
+    /// Print a session's transcript as WebVTT, or the whole session as Markdown, e.g. `eco export <id> --format md > session.md`.
+    Export {
+        id: String,
+        /// The document's format: vtt (the default) or md
+        #[arg(long, default_value = "vtt", value_parser = ["vtt", "md"])]
+        format: String,
+    },
     /// Say who a speaker of a session is (its label, as `eco show` lists it).
     #[command(group(clap::ArgGroup::new("who").required(true)))]
     Speaker {
@@ -615,7 +620,7 @@ impl From<Command> for Run {
                 id,
                 text: text.join(" "),
             },
-            Command::Export { id } => cli::Request::Export { id },
+            Command::Export { id, format } => cli::Request::Export { id, format },
             Command::Speaker {
                 id,
                 label,
@@ -856,7 +861,16 @@ fn window_request(words: &str) -> Option<cli::Window> {
 /// desktop config it cannot write is a warning and exit status 1 after the
 /// rest ran.
 async fn set_up(harnesses: Vec<String>) -> Result<()> {
-    for done in setup::run().await? {
+    // The on-device cleanup and transcription models are downloaded only when
+    // the config asks for them.
+    let config = config::load(&paths::config_file()).ok();
+    let cleanup = config
+        .as_ref()
+        .is_some_and(|config| config.stt.cleanup.mode == config::CleanupMode::Local);
+    let local_stt = config
+        .as_ref()
+        .is_some_and(crate::adapters::stt_local::configured);
+    for done in setup::run(cleanup, local_stt).await? {
         println!("eco: {done}");
     }
     let mut tied = true;
@@ -1347,7 +1361,18 @@ mod tests {
     fn show_delete_and_export_name_one_session() {
         assert!(matches!(request(&["show", "n1"]), cli::Request::Show { id } if id == "n1"));
         assert!(matches!(request(&["delete", "n1"]), cli::Request::Delete { id } if id == "n1"));
-        assert!(matches!(request(&["export", "n1"]), cli::Request::Export { id } if id == "n1"));
+        assert!(matches!(
+            request(&["export", "n1"]),
+            cli::Request::Export { id, format } if id == "n1" && format == "vtt"
+        ));
+        assert!(matches!(
+            request(&["export", "n1", "--format", "md"]),
+            cli::Request::Export { id, format } if id == "n1" && format == "md"
+        ));
+        assert_eq!(
+            rejected(&["export", "n1", "--format", "srt"]),
+            ErrorKind::InvalidValue
+        );
         assert_eq!(rejected(&["show"]), ErrorKind::MissingRequiredArgument);
     }
 

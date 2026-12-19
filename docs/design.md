@@ -179,12 +179,14 @@ composition happens in `src/session.rs` from `config.toml`. The crate forbids
 |---|---|---|
 | `AudioSource` | `pw-record` (any input, or what any sink plays), **WAV file** | The file adapter replays recorded meetings (`--replay <file.wav>`) to tune prompt and trigger and for automated tests. |
 | `AudioDevices` | PipeWire (`pw-dump`, `pw-record`, echo cancellation through `pw-cli`); on Windows and macOS WASAPI or Core Audio through `cpal`, without echo cancellation | A platform seam (§15): it lists the devices, builds an `AudioSource` for one, and runs echo cancellation on a microphone. Tests compose inputs with a fake. |
-| `STT` | Deepgram (streaming), ElevenLabs Scribe (streaming), OpenAI-compatible transcription (`/v1/audio/transcriptions`: LAN whisper.cpp server, Groq, OpenAI) | There is no common real-time STT standard: each protocol needs its own adapter. |
+| `STT` | Deepgram (streaming), ElevenLabs Scribe (streaming), OpenAI-compatible transcription (`/v1/audio/transcriptions`: LAN whisper.cpp server, Groq, OpenAI), Whisper on this device (`local`, candle) | There is no common real-time STT standard: each protocol needs its own adapter. |
 | `LLM` | a single OpenAI-compatible adapter | Covers OpenRouter, OpenAI, Groq, Ollama, llama.cpp — switching = `base_url` + key + model. |
+| `TranscriptCleaner` | the LLM cleaner, a chat model through the LLM adapter | A kept line is cleaned after it is shown; a test replaces the cleaner with a fake to pin the vetoes, the deadline and failing open without a provider. |
 | `EventSink` | Unix socket (overlay), text on stdout | stdout is written only when it is a terminal (`mise run start`); under the user service it is the journal, which never gets transcript, note or answer text. |
 | `TranscriptStore` | file in `~/.local/share/eco/`, null (`--no-save`) | |
 | `WindowControl` | Hyprland (`hyprctl dispatch`, its event socket); on Windows the windows themselves, told by events on the socket (`HostWindows`) | A platform seam (§15): it focuses a window process's window and leaves its windows out of screen sharing, both by pid. Tests open windows with a fake. |
 | `Notifier` | `notify-send` on Linux; Windows toast notifications on Windows | A platform seam (§15): `notify(title, body, urgency)` shows one system notification. The daemon decides when (§12.2); tests decide with a fake. |
+| `CallDetector` | `pw-dump`'s running audio streams and `hyprctl clients -j`'s windows on Linux; unsupported on Windows and macOS | A platform seam (§15): it names the calls going on now, each app and its suggested title. Tests poll with a fake. |
 
 Rule: only add a port when two real implementations exist or a test clearly
 benefits.
@@ -249,7 +251,16 @@ eco/
   traces (§12.4). Nothing is transcribed or stored.
 - **Live voices:** while a session records, each input that is not the
   user's sends its speech to a child `eco diarize` (when `eco setup` installed
-  the speaker model); nothing reaches disk. The child tells the speakers apart
+  the speaker model); nothing reaches disk. When the pyannote segmentation model
+  is installed too, the child runs it over each region first: 10 s windows every
+  5 s, decoded from the 7-class powerset to how many of three local speakers
+  each 16.875 ms frame holds, and averaged where windows meet. A 1.5 s window
+  that holds mostly one voice is embedded whole; one holding an overlap is
+  embedded from the longest one-voice stretch in it, so a second speaker does
+  not pollute the voice. Where the model's local slots anchor two different
+  speakers in an overlap, and the next speaker heard is one of them, the other
+  is told as a second turn over the same stretch. Without the segmentation
+  model the child hears the VAD's regions exactly as before. The child tells the speakers apart
   as it hears them, one speech region at a time: each 1.5 s window (every
   0.75 s) joins the speaker whose running voice (the mean of their windows) is
   nearest, or starts a new speaker when every voice is at a cosine distance of
@@ -366,6 +377,7 @@ eco/
 | **ElevenLabs Scribe v2 Realtime (streaming)** | Phrases ~1.1 s after speech ends (AMI); files streamed | Paid, audio leaves the machine, own WebSocket protocol |
 | **whisper.cpp + Vulkan on the LAN server** — development | Free, private, fast on the RX 9060 XT | Per segment (no real streaming); only at home |
 | **Groq/OpenAI (`/v1/audio/transcriptions`)** | Cheap, fast, same format as the LAN server | Per segment (no streaming) |
+| **whisper-base on this device (candle)** | Free, private, offline, no service to run | CPU only; per segment (no streaming); 30 s windows |
 | **Gemini (audio straight into the LLM)** | Removes the STT | Audio input via OpenRouter unverified — not built until validated |
 
 - `faster-whisper` dropped: CTranslate2 only accelerates on CUDA (NVIDIA).
@@ -442,6 +454,25 @@ eco/
   a server that refuses it (400, e.g. `gpt-4o-transcribe`) is asked for plain
   `json` from then on, the whole segment one phrase. Imports keep a line per
   phrase; a live session joins a segment's phrases into one line.
+- **On this device:** a provider whose `base_url` is `local` runs
+  `whisper-base` in the daemon through candle, with no key and no network.
+  16 kHz mono PCM becomes the 80-bin log-mel Whisper was trained on,
+  reflect-padded and zero-padded to its 30 s window (never trimmed: a shorter
+  window makes it repeat); the encoder reads it once, and a greedy decoder
+  writes the text token by token. Each 30 s window is one phrase. The
+  language is the session's, reduced to its base code and mapped to Whisper's
+  token (`pt-BR` is `pt`), or detected from `<|startoftranscript|>` for
+  `auto`; a code Whisper does not know is heard as English. The glossary is a
+  prompt after the language tokens, left out whole when it does not fit half
+  the context. Every special token but the end, every timestamp and the
+  model's own suppressed tokens are never said; a first step that reads no
+  speech, or a tail that starts repeating, ends the text, so a silent clip
+  gives nothing instead of a loop. It runs off the async runtime, one clip at
+  a time. The bundle is read from `models/whisper-base/` (§8): a missing one
+  fails the model with a message to run `eco setup`, which downloads it only
+  when a local transcription model is registered (§9). `openai/whisper-base`
+  is MIT code with Apache-2.0 weights, 74M parameters, and hears 99
+  languages.
 - **Language:** `stt.languages` lists the codes the user works in (`pt`, `en`,
   `ja`…, plus `auto`, which leaves detection to the server per segment) and
   `stt.language` is the one new sessions start in. Each session is transcribed
@@ -451,6 +482,68 @@ eco/
   `language` record), changing only that session's transcriber; the config
   window edits the list and the default. The LAN server runs with `-l auto` so
   each request decides.
+- **Vocabulary:** `[stt] vocabulary` is the user's glossary of words and names
+  transcription should get right, and the names in the people registry follow
+  it. They are trimmed, empties and repeats (compared without case) are
+  dropped, and the first spelling is kept. Every request carries them, live or
+  imported. Each provider takes only what it can hold, so a long list never
+  fails a request: Deepgram takes repeated `keyterm` query parameters on
+  Nova-3 only (Nova-2 and older have no keyterm prompting, and Deepgram refuses
+  a request over its 100-term, 500-token limit), at most 100 terms of 50
+  characters and 400 characters together; Scribe takes repeated `keyterms`
+  parameters, at most 50 terms of 20 characters and 400 characters together;
+  the OpenAI-compatible adapter sends a `prompt` of the terms joined by commas,
+  under 800 bytes, well inside whisper's 224-token prompt. The terms are never
+  logged. A saved config restarts the pipeline, so a changed glossary takes
+  effect at once; a person named mid-session is heard from the next pipeline on.
+- **Replacements:** `[[stt.replacements]]` rewrites each finalized line before
+  it is kept or shown, live or imported: `from` is the text often misheard and
+  `to` what is written instead. `whole_word` (default true) matches only where
+  no letter, digit or `_` joins the text on a side it begins or ends with one,
+  so `eco` is not found in `economy`; `case_sensitive` (default false) matches
+  the text as written. Rules run in one pass, in order: at the earliest place
+  one matches, the first rule that does is applied, and scanning goes on after
+  what it wrote, so rules never cascade or loop. A saved config applies them at
+  once.
+- **Cleanup:** `[stt.cleanup]` cleans each finalized line after it is kept and
+  shown, so capture and the transcript never wait for it: fillers, stutters,
+  false starts and spoken self-corrections go, punctuation and capitalization
+  are fixed. `mode = "llm"` asks a chat model, `model` or the first usable chat
+  model, in the language the line was said in. `mode = "local"` runs the
+  on-device `CleanupTaggerV3.1` span-CRF tagger through tract, English only: a
+  line whose language is not English is left as it was. Its bundle
+  (`cleanup_tagger_v3.int8.onnx`, `tokenizer.json`, `runtime.json`) is read
+  from the data directory's `models/cleanup-v3/` (§8), which `eco setup`
+  downloads, SHA-256 checked, only when the config asks for local cleanup.
+  One line takes at most `timeout_ms` (default 1500, 100 to 30000); a line
+  that fails or takes longer is kept as it was. The cleaned line is checked
+  against permanent vetoes before
+  it replaces the line (a `TranscriptCleaner` port, in `src/ports.rs`): a
+  candidate that is empty, much longer than the line, or that opens with a
+  preamble is refused; so is one that loses a negation (`not`, `n't`, `no`,
+  `never`, `without`, `neither`, `nor`, `não`, `nunca`, `jamais`, `sem`, `nem`,
+  `ない`, `ません`, `ず`), a number, a URL, email, file path, command-line flag or
+  code identifier, or one of the protected terms the line held: `[stt]
+  vocabulary`, the names of the people, and what replacements write. A refused
+  line, a failed request or a timeout leaves the line untouched and is not
+  shown as an error; a translated line is translated after it is cleaned. The
+  cleaned text is an `edited` record appended to the session log, like a user's
+  correction, so the original line stays in the log. At most two lines are
+  cleaned at once, and ending the session or saving the config cancels those
+  still waiting. `mode = "off"` (the default) cleans nothing. The local
+  tagger (`src/domain/cleanup_crf.rs`, run by
+  `src/adapters/cleanup_tract.rs`) splits a line into lossless atoms of core
+  and separator, keeping URLs, emails and flags opaque, tokenizes each atom
+  with the bundle's byte-level BPE, and runs the ONNX tagger over overlapping
+  windows of at most 256 tokens, each window length compiled once and kept.
+  Its 15 action states are a CRF with hard structural transitions; a Viterbi
+  path's deletion spans survive only when their joint posterior reaches
+  `min_span_prob`, a span's posterior summed over every legal path, not a
+  product of token marginals. Surviving pairs are scored for punctuation
+  (the two 64-wide projections and three flags, 131 features over 9 classes,
+  each class taken only above its probability floor) and each atom for a case
+  edit, then rendered. `CleanupTaggerV3.1` is Apache-2.0, built on the
+  `jhu-clsp/ettin-encoder-32m` backbone.
 - **Transcribers:** each input is captured once, into a hub; a transcriber
   reads it for one model in one language — the model of a session's kind, in
   the session's language — and every recording session listening with the same
@@ -732,12 +825,18 @@ matches them; `eco sessions --tag` filters by one, combined with `--kind`,
 
 ### 7.6 Export
 
-A session's transcript as WebVTT — one cue per line, the speaker in a
-`<v Name>` span, times from the session's start. Lines keep only their start,
-so a cue ends at the next line or after its words (0.35 s each, 1–10 s);
-importing the export gives the same lines, speakers and starts back. From the
-CLI (`eco export <id> > session.vtt`) or the session's detail (COPY VTT in its ⋯
-menu, to the clipboard).
+A session's document, in two formats. WebVTT is its transcript: one cue per
+line, the speaker in a `<v Name>` span, times from the session's start. Lines
+keep only their start, so a cue ends at the next line or after its words
+(0.35 s each, 1–10 s); importing the export gives the same lines, speakers and
+starts back. Markdown is the whole session as it reads now: its title and
+details (kind, start, language, tags, attendees, speakers), the lines with
+their speakers and times from the start, the user's notes, and the answers
+kept, each with its action and prompt. Lines corrected, merged or split, and
+answers removed, read as they are now. From the CLI
+(`eco export <id> > session.vtt` or
+`eco export <id> --format md > session.md`) or the session's detail (COPY VTT
+and COPY MARKDOWN, to the clipboard).
 
 ### 7.7 Import
 
@@ -862,7 +961,7 @@ below is built in `src/paths.rs` (§15).
 | `~/.local/share/eco/sessions/index.json` | the session index: what eco knows of each log without reading it again (below); deleting it costs one slower listing | the daemon |
 | `~/.local/share/eco/people/<id>.json` | a person: name, color, voiceprints (§7.4) | the daemon |
 | `~/.local/share/eco/people/voices/<session>.json` | the voices of a session's diarized speakers (§7.3) | the daemon |
-| `~/.local/share/eco/models/` | the Silero VAD and WeSpeaker CAM++ models; a package that ships them (`share/eco/models`, §13) is read first | `eco setup` |
+| `~/.local/share/eco/models/` | the Silero VAD, WeSpeaker CAM++, pyannote segmentation, optional cleanup-v3 (`cleanup-v3/`) and optional on-device Whisper (`whisper-base/`) models; a package that ships the first three (`share/eco/models`, §13) is read first | `eco setup` |
 | `~/.local/state/eco/update.json` | the last check for a release that GitHub answered (§13): `checked_at` (Unix seconds), `latest` (the tag's version) and `notes` (the release page) | the daemon |
 | `$XDG_RUNTIME_DIR/eco.sock` | the socket (§10) | the daemon |
 | `$XDG_RUNTIME_DIR/eco.token` | the token for this run: the windows' (§9), and on Windows every client's admission (§10), `0600`, removed when the daemon exits | the daemon |
@@ -978,6 +1077,18 @@ rules = """
 model = "deepgram"                          # the transcription model sessions use by default
 language = "pt"                             # one of `languages`
 languages = ["auto", "pt", "en", "es", "ja"] # offered by the overlay's dropdown
+vocabulary = ["Kubernetes", "São Paulo"]     # words and names to transcribe right; people's names are added
+
+[[stt.replacements]]                        # rewrites finalized lines, in order
+from = "Kubernets"                          # as transcription often hears it
+to = "Kubernetes"                           # what it is written as
+# case_sensitive = false                    # default: any case matches
+# whole_word = true                         # default: never inside a longer word
+
+[stt.cleanup]                               # optional: tidies kept lines afterwards
+mode = "off"                                # "off", "local" (on device, English) or "llm" (a chat model)
+# model = "gemini"                          # a chat model for "llm"; the default chat model when absent
+# timeout_ms = 1500                         # per line, 100 to 30000; a slower line is kept as it was
 
 [llm]
 model = "gemini"                            # the assistant: a registered model's name
@@ -1008,11 +1119,15 @@ name = "openrouter-omapass"
 omapass = "openrouter"                      # or credential = "<name>" on Windows
 
 # A provider: an address and the secret its requests carry. A server on the
-# LAN has no secret.
+# LAN has no secret; the on-device transcriber has neither.
 [[providers]]
 name = "deepgram"
 base_url = "wss://api.deepgram.com/v1/listen" # streaming; or an OpenAI-compatible URL
 secret = "deepgram"
+
+[[providers]]
+name = "on-device"
+base_url = "local"                         # runs whisper-base here: no key, no network
 
 [[providers]]
 name = "lan"
@@ -1047,6 +1162,12 @@ type = "transcription"
 provider = "lan"
 model = "whisper-1"
 kinds = ["idea"]                            # idea sessions transcribe here
+
+[[models]]
+name = "whisper-local"
+type = "transcription"
+provider = "on-device"
+model = "whisper-base"                      # the only local model
 
 [[models]]
 name = "qwen-lan"
@@ -1088,6 +1209,7 @@ language = "auto"                           # interface language pack, or auto
 hide_from_share = false                     # eco's windows hidden from screen shares (and screenshots)
 tray = false                                # an icon in the system tray (§12.7)
 notifications = false                       # system notifications while no eco window is active (§12.2)
+detect_calls = false                        # look for calls and prompt once each (§12.2); never starts a session
 
 [update]
 check = true                                # once a day, ask GitHub for the latest release's tag (§13); false never asks
@@ -1121,6 +1243,12 @@ model = "grok"                              # a registered model; the assistant'
 hook = "~/bin/crm-push --board leads"       # run with ECO_SESSION and ECO_TITLE (optional)
 hook_auto = true                            # after every answer; else from its send button
 ```
+
+`local` is the one base URL that is not an address: it names the on-device
+transcriber. A local provider takes no secret, serves transcription models
+only, and each model on it is one of eco's on-device models (`whisper-base`).
+`eco setup` downloads its bundle only when such a model is registered, so a
+config without one never downloads it.
 
 A model names its provider, and a provider its secret, so the key source of
 several models is kept once. A config whose models carry `base_url` and
@@ -1588,8 +1716,11 @@ name in any case), `person.rename <json>` (`{"id","name"}`),
 and `session.note <json>` (`{"id","text"}`)
 (ask or note any session, open or stored; `ask`, `action` and `note` go to the
 open one),
-`session.export <id>` (the transcript as WebVTT:
-`{"type":"session_export","id","format":"vtt","text"}`),
+`session.export <id>` or `session.export <json>` (`{"id","format"}`, the format
+`vtt` when it is left out: `vtt` for the transcript as WebVTT, `md` for the
+whole session as Markdown; the answer
+`{"type":"session_export","id","format","text"}`, `export.unknown_format` for
+another format),
 `overlay.open` (open the app: another window on a live session no window
 shows, else the newest window brought forward, else a window; then
 `overlay_status`, with `"raised": true` when an open window was brought
@@ -1630,8 +1761,9 @@ Every command and flag is in [cli.md](cli.md), generated by `usage generate md`
 from the usage spec the binary prints (`eco usage`, hidden from the help).
 How the commands are built:
 
-- `setup` downloads the VAD and speaker models and publishes the agent skill;
-  `bench` measures model latency and diarization. Neither needs a daemon.
+- `setup` downloads the VAD, speaker and segmentation models and publishes the
+  agent skill; `bench` measures model latency and diarization. Neither needs a
+  daemon.
 - `start`, `stop`, `restart` and `status` manage the daemon. The user service
   runs `eco daemon --headless`; `eco start` starts it if needed and waits for
   `overlay_status` after opening the window (`--headless` skips it). The
@@ -1705,7 +1837,7 @@ How the commands are built:
   executable's version, the running daemon's (`null` when none runs), the
   latest release — what the running daemon last found, `null` before its first
   check, or with no daemon asked of GitHub — and `"release"`.
-- `doctor` checks the installed files, the VAD and speaker models, that the
+- `doctor` checks the installed files, the models, that the
   config loads, that each model's key source resolves (by name; no value is
   read out), that the daemon runs, and the global shortcuts (Hyprland's binds
   on Linux, the registered keys on Windows). It prints one JSON object whose
@@ -1884,6 +2016,16 @@ reconnects to the socket on its own.
   (§13); an answer finished, named by its skill or its question, never its
   text; and an error the windows show as an error. Nothing else, and never a
   secret or transcript text.
+- **Call prompts:** with `[ui] detect_calls` on (Settings › General, off by
+  default) the daemon asks the `CallDetector` (§3.1, §15) every three seconds
+  and, once per call, sends a `Notifier` notification asking whether to start a
+  session, naming the app and the suggested title, whatever `[ui]
+  notifications` says and whichever window is active. It never starts a
+  session, captures audio or transcribes: the user starts the session as
+  usual. No call is looked for while a session records, and a call prompts
+  once for its whole duration and stays quiet five minutes after it ends, so a
+  flickering stream never prompts twice (`src/domain/call_detect.rs`). On a
+  platform with no detector it reports `call_detection.unsupported` once.
 
 ### 12.3 Screens and dialogs
 
@@ -2319,7 +2461,9 @@ table, then closes the window. Keys show only in the shortcuts dialog
   provider uses is not deleted.
 - **Providers** (`ProvidersSection`, `ProviderView`): a row per provider — name,
   base URL, secret, and the models that use it. Edited: name (the models follow),
-  base URL and the secret, picked from Secrets or none. A provider a model uses is not deleted.
+  base URL (an `http(s)://` or `ws(s)://` address, or `local` for the on-device
+  transcriber) and the secret, picked from Secrets or none (a `local` provider
+  takes none). A provider a model uses is not deleted.
 - **Models** (`ModelsSection`): the registry and the defaults — a row per
   model, chat and transcription alike: its name, type, the provider's model
   id, DEFAULT (what it is the default for: CHAT, TRANSLATION, REVIEW,
@@ -2359,7 +2503,8 @@ table, then closes the window. Keys show only in the shortcuts dialog
   and returns to the table with it picked. For the row picked, MAKE DEFAULT and
   DELETE, which asks first and, for the default, names the first language
   left, the new default; the last language stays. The default transcription
-  model is set on Models.
+  model is set on Models. VOCABULARY opens the glossary and REPLACEMENTS the
+  rules that rewrite finalized lines, each saved at once.
 - **Session kinds** (`KindsSection`): the kinds, the default first (suggested
   by the start and import dialogs), each row the kind, DEFAULT on the first and
   the models its sessions transcribe and answer with, `No chat model` where
@@ -2402,7 +2547,8 @@ table, then closes the window. Keys show only in the shortcuts dialog
   language, a dropdown of `auto` and the packs; HIDE FROM SCREEN SHARING (off
   by default), whose help says eco then shows black in the user's screenshots
   and recordings too (§13); SHOW ECO IN THE TRAY (off by default, §12.7);
-  SYSTEM NOTIFICATIONS (`[ui] notifications`, off by default, §12.2).
+  SYSTEM NOTIFICATIONS (`[ui] notifications`, off by default, §12.2); DETECT
+  CALLS (`[ui] detect_calls`, off by default, §12.2).
   REVIEWER: REVIEW ANSWERS (`[reviewer] enabled`), the reviewer's model named
   beside its switch, on or off, as a hint; turned on with no reviewer
   model, `Draft.review` takes the chat default; and SHOW THE DRAFT
@@ -2494,17 +2640,19 @@ eco/lib/eco/eco-window.exe     the window, with its Qt runtime beside it
 eco/lib/eco/eco-launch.exe     the Start menu entry's program, no console
 eco/share/eco/overlay/         the QML it runs
 eco/share/eco/eco.ico          the icon of eco's notifications
-eco/share/eco/models/          the Silero VAD and WeSpeaker CAM++ models
+eco/share/eco/models/          the Silero VAD, WeSpeaker CAM++ and pyannote segmentation models
 eco/LICENSE  eco/MODELS-LICENSES.txt  eco/README.txt
 ```
 
 The models are what `eco setup` of the build downloads into the data
 directory, checked against the checksums pinned in `src/setup.rs`, then copied
-into the folder; `paths::vad_model` and `paths::speaker_model` prefer the
+into the folder; `paths::vad_model`, `paths::speaker_model` and
+`paths::segmentation_model` prefer the
 shipped copy and fall back to the data directory, so a package works with no
 network and no `eco setup` (which says a shipped model ships and downloads
-nothing for it). Silero VAD is under the MIT licence and the WeSpeaker CAM++
-model under Apache-2.0 (its model card), both of which allow redistribution
+nothing for it). Silero VAD is under the MIT licence, the WeSpeaker CAM++
+model under Apache-2.0 (its model card) and the pyannote segmentation 3.0 model
+under MIT (CNRS), all of which allow redistribution
 with their notices, shipped in `MODELS-LICENSES.txt`.
 
 `packaging/windows/eco.wxs` is the WiX source: the folder in
@@ -2874,7 +3022,7 @@ command:
 
 ```bash
 mise install
-mise run setup              # build the daemon, download the VAD and speaker models
+mise run setup              # build the daemon, download its models
 mise run start              # build and run this checkout with its window
 mise run start -- --replay session.wav   # a 16 kHz mono WAV instead of a call
 mise run start -- --headless             # no window; pair with `mise run overlay`
@@ -2885,7 +3033,7 @@ mise run window:build       # eco-window, into target/window (the tasks that run
 mise run qt:install         # Windows and macOS: the Qt eco-window builds with, into .qt
 mise run check              # the gate: lint, test, cli:check, docs:check
 mise run lint               # cargo fmt and clippy, every warning fatal
-mise run test               # the domain tests, i18n, VAD and speaker parity
+mise run test               # the domain tests, i18n, model parity
 mise run coverage           # per-file test coverage with cargo-llvm-cov (not part of check)
 mise run cli:gen            # docs/cli.md, from the binary's usage spec
 mise run docs:check         # every relative link and picture resolves
@@ -3070,6 +3218,7 @@ is `src/adapters/unsupported.rs`, which says so whenever it is used.
 | The window host's bridge | `eco-window`'s `EcoHost` module, built with the system's compiler and Qt by Ninja: `Host` gives the QML its pid, its environment and local paths, and copies to the Wayland clipboard through `wl-copy`; `LineSocket` is a `QLocalSocket` to the daemon socket the daemon names in `ECO_SOCKET`; `TextFile` reads and watches files, such as the Omarchy theme under `XDG_STATE_HOME` that `overlay/Eco/Core/Theme.qml` follows | the same module, built with MSVC through CMake's Visual Studio generator against the Qt `scripts/qt-install` puts under `.qt`, with Qt's libraries copied beside `eco-window.exe` by `windeployqt`; `src/adapters/overlay.rs` runs `<prefix>\lib\eco\eco-window.exe` beside an installed `eco`, else the checkout's `target\window\eco-window.exe`. `Host.copy` puts the text on the clipboard through Qt and flushes it to Windows (`OleFlushClipboard`, from `ole32`), `Host.hideFromCapture` sets the windows' display affinity, and `LineSocket` connects to the named pipe and sends `auth <token>` first. `tests/window.rs` and `tests/overlay.rs` run there too, the second with the `qmltestrunner` under `.qt`. System follows Qt's light/dark system preference; Dark, Light and Custom use the selected palette | the same module, built with Ninja and the system's compiler against the Qt `scripts/qt-install` puts under `.qt/<version>/macos`, its libraries found at the path CMake writes into the program; `src/adapters/overlay.rs` runs the checkout's `target/window.noindex/eco.app`. The bundle is named `eco` and carries `packaging/macos/eco.icns`, which `mise run icon` renders from `packaging/eco.svg` as it renders the Windows icon, so the app reads and looks as on Linux. Opened from Finder or Launchpad, with no file, the program starts `bin/eco start` five folders up from `Contents/MacOS` and exits, as `eco-launch.exe` does on Windows; a start that fails there shows nothing. The window asks for no permission: it runs as the daemon to macOS, and Qt refuses to ask for the microphone in a process whose responsible process, the daemon, has no bundle (`qt.permissions: Could not request QMicrophonePermission`, seen in the daemon log); the daemon's own opening asks. `Host.copy` puts the text straight on the general pasteboard (`window/bridge_macos.mm`): through Qt, the text was gone once the window was killed, since Qt hands the pasteboard a promise of it (seen in `tests/window.rs`). The theme directory is empty, as on Windows. Every text is in `Host.monospaceFamily`, the system's fixed-width family (`QFontDatabase::systemFont(FixedFont)`): macOS knows no `monospace`, the family the theme names elsewhere, and without it Qt drew the HUD in the proportional system font (seen in the daemon log: `missing font family "Monospace"`). `tests/window.rs` and `tests/overlay.rs` run there (measured on macOS 27.0.1); the bridge test waits for the application to become active, which offscreen Qt makes it once its window shows | `window/main.cpp`, `window/host.h`, `window/line_socket.h`, `window/text_file.h`, `scripts/window-build`, `scripts/qt-install`, `window/bridge_macos.h`, `window/bridge_macos.mm`, `window/Info.plist` (macOS) |
 | The tray icon | `Qt.labs.platform`'s `SystemTrayIcon`, which Qt exports as a StatusNotifierItem with a D-Bus menu (qt6-base carries Qt D-Bus); the bar's tray shows it | the same type, a notification area icon whose menu is a Qt Widgets menu; `windeployqt` ships Qt Widgets and the `Qt.labs.platform` plugin with `eco-window.exe` | the same type, an item in the menu bar that does not hold its menu (§12.7): a click opens the window, a secondary click the menu; measured on macOS 27.0.1 in the real menu bar | `overlay/tray.qml`, `src/adapters/overlay.rs` |
 | System notifications | the `Notifier` port, adapter `notify-send`: `notify-send` with the app name `eco`, the installed eco icon and the urgency (`normal`, or `critical` for an error); a missing `notify-send` is written to the daemon's log | adapter `Toasts`: a Windows toast notification through the WinRT `ToastNotificationManager` of the `windows` crate's safe projection, `long` for an error, under eco's app id `This-Is-NPC.eco`. eco is not a packaged app, so the app id is registered for the user in `HKCU\Software\Classes\AppUserModelId\This-Is-NPC.eco`, `DisplayName` `eco` and `IconUri` the shipped `share\eco\eco.ico`, through the `windows-registry` crate's safe interface: Windows then labels the toast "eco" with eco's icon, with no Start-menu shortcut. `eco setup` writes the key (adapter `ToastName`), and the notifier writes it again before each toast, writing nothing when it holds these values, so a daemon whose setup never ran or whose key was deleted still shows "eco"; a build that is not installed ships no icon and leaves a registered one alone. A key it cannot write sends the toast under Windows PowerShell's app id, which Windows always has, labelled "Windows PowerShell", and says why in the daemon's log. The MSI registers the same key for all users (§13), and `install.ps1` deletes the per-user one when it removes an older install. Both chosen with `#[cfg]` in `src/session.rs`. Only with `[ui] notifications` on and no eco window active (§12.2) | adapter `Osascript`: `osascript` runs `display notification` with the title and body handed as its arguments after `--`, so no text is read as AppleScript; macOS has no urgency, so a critical notification also plays the alert sound `Basso`, and whether it shows as a banner or an alert is the user's setting. It is run on a thread of its own, as on Linux (`src/adapters/notify_program.rs`, shared), and a failure is written to the daemon's log. The arguments are tested; `osascript` exiting 0 was seen, the notification on screen was not | `src/ports.rs`, `src/domain/notifications.rs`, `src/session.rs`, `src/adapters/notify_linux.rs`, `src/adapters/notify_windows.rs`, `src/adapters/notify_macos.rs`, `src/adapters/notify_program.rs` (Linux and macOS) |
+| Call detection | the `CallDetector` port, adapter `LinuxCalls`: the `Stream/Input/Audio` and `Stream/Output/Audio` nodes `pw-dump` lists in `running` state, matched to the windows of `hyprctl clients -j`. A call app (Zoom, Microsoft Teams, Discord, Slack) holding a stream is a call on its own; a browser (Chrome, Chromium, Brave, Firefox, Edge, Zen, Vivaldi, Helium, Arc) is one only while a browser window's title shows a call (Google Meet, meet.google.com, Zoom Meeting, Microsoft Teams, Huddle, Slack, Discord), and the suggested title is that window's without the trailing browser suffix (` - Google Chrome`, ` — Mozilla Firefox`). A program that is missing or prints no JSON lists nothing: a native call is still found from its stream without `hyprctl`. Composed in `src/session.rs`; the state machine prompts once per call, never while a session records, and never starts one | none yet, a known limitation: adapter `NoCalls` returns `CallDetectError::Unsupported`, and the daemon reports `call_detection.unsupported` when `[ui] detect_calls` is on | none yet, the same `NoCalls` | `src/ports.rs`, `src/adapters/call_detector_linux.rs`, `src/adapters/call_detector_unsupported.rs`, `src/domain/call_detect.rs`, `src/session.rs` |
 | Shortcuts | a global Hyprland bind that runs an `eco window` command, which sends one line to the socket and returns once the daemon has read it: `window.call` for those that open a view, the daemon giving that window the keyboard | the daemon registers `[shortcuts]` (§9) itself, `Win+Alt+A`, `Q`, `C`, `N`, `P`, `H` and `E` by default, the keys of `eco.lua` with the Windows key for SUPER, none of them one Microsoft documents for Windows (`Win+Alt` with a digit opens a taskbar jump list, and was refused on a desktop; the Game Bar holds `G`, `M`, `R` and `T`; Omarchy binds `SUPER+ALT+1` to `5` to a group's windows), through the `windows-hotkeys` crate: `RegisterHotKey` on a hidden message-only window of a thread of its own, which waits for `WM_HOTKEY` in the crate's loop. A pressed key hands the daemon's loop the very line `eco window` builds (`cli::Window::line`), so it is routed as the command would be. A key the system refuses, another program holding it, is written to the daemon's log and greets every client in a `shortcuts` event (§10.1) listing the keys left off, which is no error: the shortcuts are optional, the others still work, and `eco doctor` passes with the keys named; the settings window has no place for shortcuts, so others go in the config file, created if missing. Chosen over `global-hotkey`, which registers the same way but leaves the message loop to the application, and that loop is `unsafe` code eco forbids, and over `livesplit-hotkey`, which installs a low-level keyboard hook: it sees every key pressed in every program, passes the shortcut on to the program in front as well (Win+Alt+1 would also open the first taskbar program's jump list) and cannot tell a key another program holds (read in the crates' sources). The keys are read when the daemon starts. Over ssh the system refuses every key: that session has no interactive window station (`RegisterHotKey` fails with error 1459, `ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION`, measured), so each is reported; on a desktop, `Win+Alt+C`, `N`, `H` and `E` registered and worked when pressed (seen in a desktop test). `eco window` works as on Linux, knowing the daemon has read its line from the `synced` answer to `sync` (§10) | none, a known limitation: macOS reaches a global key only through the main thread's event loop, which the daemon does not run, so it registers none and greets with every key in `shortcuts` `unavailable`; `eco doctor` fails the check and says to bind a key to an `eco window` command in the Shortcuts app, which reaches the running daemon as Hyprland's bindings do | `packaging/hypr/eco.lua`, `src/cli.rs`, `src/shortcuts.rs`, `src/adapters/shortcuts_windows.rs` |
 | The hook shell | `shell()` runs each hook with `sh -c` | `shell()` runs each hook with `cmd /S /C "<command>"`, the command handed over as written, for cmd does not read its line by the quoting rules other programs use; a hook reads `%ECO_SESSION%` and `%ECO_TITLE%`. cmd is on every Windows | as on Linux: `sh -c` | `src/adapters/hook_shell.rs` |
 | The omapass keyring | a secret with `omapass` reads a key through the omapass CLI | omapass does not exist: it is never installed, and a key from it fails | as on Linux, looked up on `PATH`; Omarchy does not exist there, so it is not installed | `src/adapters/omapass.rs` |

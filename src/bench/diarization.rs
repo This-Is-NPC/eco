@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::adapters::audio_file::WavFileSource;
+use crate::adapters::segmentation_tract::TractSegmenter;
 use crate::adapters::speaker_tract::TractEmbedder;
 use crate::adapters::vad_silero::{SileroModel, SileroVad};
 use crate::bench::clusters::{
@@ -21,7 +22,7 @@ use crate::domain::diarization::{
 };
 use crate::domain::segmenter::SegmenterConfig;
 use crate::paths;
-use crate::ports::{AudioError, SAMPLE_RATE};
+use crate::ports::{AudioError, SAMPLE_RATE, SpeechSegmenter};
 
 pub struct Options {
     /// Where the recordings and their references are.
@@ -102,6 +103,7 @@ pub async fn diarize(
     path: &Path,
     vad: &SileroModel,
     embedder: &TractEmbedder,
+    segmenter: Option<&TractSegmenter>,
 ) -> Result<(Vec<Region>, f64)> {
     let mut source = WavFileSource::new(path.into(), false);
     let mut vad = SileroVad::new(vad.clone());
@@ -114,7 +116,8 @@ pub async fn diarize(
     let mut add = |segment: crate::domain::segmenter::Segment| {
         heard = heard.max(segment.start + segment.pcm.len());
         let start = segment.start as f64 / f64::from(SAMPLE_RATE);
-        match region(embedder, start, &segment.pcm) {
+        let segmenter = segmenter.map(|segmenter| segmenter as &dyn SpeechSegmenter);
+        match region(embedder, segmenter, start, &segment.pcm) {
             Ok(region) => regions.push(region),
             Err(e) => {
                 failed.get_or_insert(e);
@@ -135,6 +138,12 @@ pub async fn diarize(
         bail!("{}: {e}", path.display());
     }
     Ok((regions, heard as f64 / f64::from(SAMPLE_RATE)))
+}
+
+/// The overlap-aware segmenter when its model is installed; without it, the
+/// regions are heard as the VAD cut them.
+pub fn segmenter() -> Result<Option<TractSegmenter>> {
+    TractSegmenter::installed().map_err(|e| anyhow::anyhow!(e.0))
 }
 
 fn hypothesis(turns: &[Turn]) -> Vec<Segment> {
@@ -269,11 +278,13 @@ pub async fn run(options: Options) -> Result<()> {
     let loading = Instant::now();
     let embedder = TractEmbedder::load(&model).map_err(|e| anyhow::anyhow!(e.0))?;
     let vad = SileroModel::load(&paths::vad_model())?;
+    let segmenter = segmenter()?;
     println!(
-        "model {} loaded in {} ms; collar {} s",
+        "model {} loaded in {} ms; collar {} s; overlap segmentation {}",
         model.display(),
         loading.elapsed().as_millis(),
-        options.collar
+        options.collar,
+        if segmenter.is_some() { "on" } else { "off" }
     );
     let mut meetings = Vec::new();
     for name in recordings(&options)? {
@@ -285,7 +296,13 @@ pub async fn run(options: Options) -> Result<()> {
             Err(_) => None,
         };
         let started = Instant::now();
-        let (regions, length) = diarize(&base.with_extension("wav"), &vad, &embedder).await?;
+        let (regions, length) = diarize(
+            &base.with_extension("wav"),
+            &vad,
+            &embedder,
+            segmenter.as_ref(),
+        )
+        .await?;
         let took = started.elapsed().as_secs_f64();
         println!(
             "{name}: {:.1} min in {took:.1} s ({:.0}x real time)",

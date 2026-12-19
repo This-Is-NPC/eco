@@ -37,7 +37,7 @@ def models(root, target):
     subprocess.run([root / "target/release/eco.exe", "setup"], check=True)
     downloaded = Path(os.environ["LOCALAPPDATA"]) / "eco/models"
     target.mkdir(parents=True)
-    for name in ("silero_vad.onnx", "wespeaker_campplus.onnx"):
+    for name in ("silero_vad.onnx", "wespeaker_campplus.onnx", "pyannote_segmentation_3.onnx"):
         shutil.copy2(downloaded / name, target / name)
 
 

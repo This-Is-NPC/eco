@@ -83,7 +83,7 @@ elif sys.platform == "darwin":
     subprocess.run([eco / "bin/eco", "setup"], check=True, stdout=subprocess.DEVNULL)
     downloaded = Path.home() / "Library/Application Support/eco/models"
     (eco / "share/eco/models").mkdir(parents=True)
-    for name in ("silero_vad.onnx", "wespeaker_campplus.onnx"):
+    for name in ("silero_vad.onnx", "wespeaker_campplus.onnx", "pyannote_segmentation_3.onnx"):
         shutil.copy2(downloaded / name, eco / "share/eco/models" / name)
     shutil.copy2(root / "LICENSE", eco / "LICENSE")
     shutil.copy2(root / "packaging/windows/MODELS-LICENSES.txt", eco / "MODELS-LICENSES.txt")

@@ -9,6 +9,12 @@ pub mod audio_ffmpeg;
 pub mod audio_file;
 #[cfg(target_os = "linux")]
 pub mod audio_pipewire;
+#[cfg(target_os = "linux")]
+pub mod call_detector_linux;
+#[cfg(not(target_os = "linux"))]
+pub mod call_detector_unsupported;
+pub mod cleanup_llm;
+pub mod cleanup_tract;
 pub mod control_socket;
 pub mod credentials;
 #[cfg(any(windows, target_os = "macos"))]
@@ -19,6 +25,7 @@ pub mod desktop_hyprland;
 pub mod desktop_windows;
 pub mod devices;
 pub mod diarizer_process;
+pub mod digest;
 #[cfg(target_os = "linux")]
 pub mod echo_cancel;
 #[cfg(all(test, unix))]
@@ -48,7 +55,9 @@ pub mod people_files;
 pub mod pipe;
 #[cfg(target_os = "linux")]
 pub mod pipewire_devices;
+pub mod query;
 pub mod releases_github;
+pub mod segmentation_tract;
 #[cfg(target_os = "macos")]
 pub mod service_launchd;
 #[cfg(target_os = "linux")]
@@ -61,6 +70,7 @@ pub mod shortcuts_windows;
 pub mod speaker_tract;
 pub mod stt_deepgram;
 pub mod stt_elevenlabs;
+pub mod stt_local;
 pub mod stt_openai;
 pub mod terminal;
 #[cfg(target_os = "macos")]

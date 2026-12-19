@@ -189,6 +189,29 @@ pub trait SpeakerEmbedder: Send + Sync {
     fn embed(&self, pcm: &[i16]) -> Result<Vec<f32>, EmbeddingError>;
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SegmentationError(pub String);
+
+/// A stretch of audio with a constant number of voices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Voices {
+    /// Seconds from the start of the audio.
+    pub start: f64,
+    pub end: f64,
+    /// How many people talk at once: 0 silence, 1 one speaker, 2 overlapping ones.
+    pub count: u8,
+    /// The local speaker slots talking, one bit each, as the model numbers them
+    /// in its window: a single bit for one speaker, two for an overlap.
+    pub slots: u8,
+}
+
+/// Overlap-aware speech segmentation: how many voices talk in each stretch.
+pub trait SpeechSegmenter: Send + Sync {
+    /// Runs of constant voice count over `pcm` (16 kHz mono), in order, covering it.
+    fn voices(&self, pcm: &[i16]) -> Result<Vec<Voices>, SegmentationError>;
+}
+
 /// What a streaming transcriber hears.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Heard {
@@ -281,6 +304,23 @@ pub trait LanguageModel: Send + Sync {
         model: &str,
         messages: Vec<Message>,
     ) -> BoxStream<'static, Result<Chunk, CompletionError>>;
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CleanupError(pub String);
+
+/// Rewrites one finalized line of speech into what was meant, keeping what it
+/// said: its numbers, negations, names and code.
+pub trait TranscriptCleaner: Send + Sync {
+    /// `text` cleaned, in `language` (a code, or "auto"), keeping every term in
+    /// `protected` that it holds.
+    fn clean<'a>(
+        &'a self,
+        text: &'a str,
+        language: &'a str,
+        protected: &'a [String],
+    ) -> BoxFuture<'a, Result<String, CleanupError>>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -531,4 +571,29 @@ pub trait Notifier: Send + Sync {
     /// Show `title` and `body` without waiting for the desktop; a failure is
     /// written to the daemon's log.
     fn notify(&self, title: &str, body: &str, urgency: Urgency);
+}
+
+/// A call going on: a meeting app or a call in a browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCall {
+    /// The service the call is in, named as it is: "Zoom", "Google Meet".
+    pub app: String,
+    /// The call's own title, from its window, cleaned of the browser's suffix.
+    pub title: Option<String>,
+}
+
+/// Why calls cannot be detected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CallDetectError {
+    /// The platform has no detector: it says so instead of finding nothing.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[error("call detection is not available on this system yet")]
+    Unsupported,
+}
+
+/// Finds the calls going on now, from the user's audio streams and windows.
+pub trait CallDetector: Send + Sync {
+    /// The calls active now, none when nothing is going on; `Unsupported` when
+    /// the platform has no detector.
+    fn active(&self) -> BoxFuture<'static, Result<Vec<DetectedCall>, CallDetectError>>;
 }

@@ -1,6 +1,7 @@
 //! `model.test`: the smallest real request a registered model answers, told
 //! as one `model_test` event: how long it took, or why it failed.
 
+use std::path::Path;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -98,9 +99,9 @@ async fn chat(model: &Resolved) -> Result<(), Failed> {
 
 /// A transcription model hears one second of silence made in memory: through
 /// its batch request, or, when it only streams, by opening and closing a stream.
-async fn transcription(model: &Resolved) -> Result<(), Failed> {
+async fn transcription(model: &Resolved, local_model: &Path) -> Result<(), Failed> {
     let failed = |why: crate::ports::TranscriptionError| Failed::Answered(why.refusal, why.why);
-    match Stt::build(model, "auto", true).await? {
+    match Stt::build(model, "auto", true, &[], local_model).await? {
         Stt::Segments(stt) => {
             let silence = vec![0i16; SAMPLE_RATE as usize];
             stt.transcribe(&silence).await.map(drop).map_err(failed)
@@ -123,8 +124,9 @@ fn told(name: &str, failure: &Value) -> Value {
 }
 
 /// Test the model `payload` names (`{"name"}`) of the saved `config`, presets
-/// among its models, with its own secret and address.
-pub(super) async fn run(payload: &str, config: &Config) -> Value {
+/// among its models, with its own secret and address; `local_model` is where
+/// the on-device bundle lives.
+pub(super) async fn run(payload: &str, config: &Config, local_model: &Path) -> Value {
     let request: Value = serde_json::from_str(payload).unwrap_or_default();
     let name = request["name"].as_str().unwrap_or_default();
     let Some(model) = config.model(name).and_then(|model| config.resolve(model)) else {
@@ -139,7 +141,7 @@ pub(super) async fn run(payload: &str, config: &Config) -> Value {
     let tested = tokio::time::timeout(LIMIT, async {
         match model.kind {
             ModelType::Chat => chat(&model).await,
-            ModelType::Transcription => transcription(&model).await,
+            ModelType::Transcription => transcription(&model, local_model).await,
         }
     })
     .await;
@@ -185,7 +187,31 @@ mod tests {
     }
 
     async fn test(config: &Config, name: &str) -> Value {
-        run(&json!({"name": name}).to_string(), config).await
+        run(
+            &json!({"name": name}).to_string(),
+            config,
+            Path::new("no-local-model"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_local_model_is_tested_offline_and_says_what_is_missing() {
+        let config = Config::from_value(json!({
+            "providers": [{"name": "on-device", "base_url": "local"}],
+            "models": [{"name": "small", "type": "transcription", "provider": "on-device", "model": "whisper-base"}],
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let reply = run(&json!({"name": "small"}).to_string(), &config, dir.path()).await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["code"], "stt.unavailable");
+        assert!(
+            reply["params"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("run `eco setup`")
+        );
     }
 
     #[tokio::test]
@@ -347,7 +373,12 @@ mod tests {
         let reply = test(&config_at("http://lan/v1", true), "nope").await;
         assert_eq!(reply["code"], "model_test.unknown");
         assert_eq!(reply["params"], json!({"name": "nope"}));
-        let reply = run("not json", &config_at("http://lan/v1", true)).await;
+        let reply = run(
+            "not json",
+            &config_at("http://lan/v1", true),
+            Path::new("no-local-model"),
+        )
+        .await;
         assert_eq!(reply["code"], "model_test.unknown");
     }
 }

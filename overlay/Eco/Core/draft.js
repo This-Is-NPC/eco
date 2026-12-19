@@ -18,6 +18,12 @@ function chats(draft) {
   return named(draft, "chat").length > 0
 }
 
+// Whether the interface switch `key` is on in the draft `d`: a switch saved
+// off is left out of the config, so missing means off.
+function interfaceOn(d, key) {
+  return ((d.ui || {})[key] === true)
+}
+
 // The model sessions of `kind` choose for `use` — "transcription", "chat" or
 // "translation" — or "" when they keep the default.
 function serving(draft, use, kind) {
@@ -61,6 +67,8 @@ function answering(draft, use, kind, action) {
     steps.push(serving(draft, use, kind))
   if (use === "translation")
     steps.push(draft.translation && draft.translation.model || "")
+  if (use === "cleanup")
+    steps.push(draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && draft.stt.cleanup.model || "")
   steps.push(use === "transcription" ? draft.stt.model : draft.llm.model)
   const at = steps.findIndex(known)
   return { name: at < 0 ? "" : steps[at], own: at === 0 }
@@ -74,7 +82,8 @@ function serves(draft, entry, use, kind, action) {
 
 // The draft with the model the daemon picked (`defaults`, its default_models)
 // in each role left empty that the daemon lists as automatic, and those roles:
-// {draft, automatic} among "transcription", "chat", "translation", "review".
+// {draft, automatic} among "transcription", "chat", "translation", "review" and
+// "cleanup" (while transcript cleanup is on).
 function resolved(draft, defaults) {
   const next = JSON.parse(JSON.stringify(draft))
   const automatic = []
@@ -89,13 +98,17 @@ function resolved(draft, defaults) {
   fill("chat", draft.llm.model, name => { next.llm.model = name })
   fill("translation", draft.translation && draft.translation.model, name => { next.translation = { model: name } })
   fill("review", draft.reviewer && draft.reviewer.model, name => { next.reviewer = Object.assign({ enabled: false }, next.reviewer, { model: name }) })
+  fill("cleanup", draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && draft.stt.cleanup.model, name => {
+    next.stt.cleanup = Object.assign({ mode: "llm" }, next.stt.cleanup, { model: name })
+  })
   return { draft: next, automatic: automatic }
 }
 
 // What the model `name` of `draft` is the default for, as the daemon picks
 // it: [{use, inherited}], `use` "chat", "translation", "review" (the
-// reviewer's model, on or off) or "transcription"; translation `inherited`
-// when no translation default is set and it follows the chat one.
+// reviewer's model, on or off), "cleanup" (while it is on) or
+// "transcription"; translation `inherited` when no translation default is set
+// and it follows the chat one.
 function defaults(draft, name) {
   const found = []
   const is = use => !!name && answering(draft, use, "", null).name === name
@@ -105,14 +118,16 @@ function defaults(draft, name) {
     found.push({ use: "translation", inherited: !answering(draft, "translation", "", null).own })
   if (!!name && !!draft.reviewer && draft.reviewer.model === name)
     found.push({ use: "review", inherited: false })
+  if (!!name && !!draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && draft.stt.cleanup.model === name)
+    found.push({ use: "cleanup", inherited: false })
   if (is("transcription"))
     found.push({ use: "transcription", inherited: false })
   return found
 }
 
 // Make the model `name` the draft `d`'s default for `use`: "chat",
-// "translation", "review" (the reviewer's model; on or off stays) or
-// "transcription".
+// "translation", "review" (the reviewer's model; on or off stays), "cleanup"
+// (turning it on) or "transcription".
 function makeDefault(d, use, name) {
   if (use === "chat")
     d.llm.model = name
@@ -120,6 +135,8 @@ function makeDefault(d, use, name) {
     d.stt.model = name
   else if (use === "review")
     d.reviewer = Object.assign({ enabled: false }, d.reviewer, { model: name })
+  else if (use === "cleanup")
+    d.stt.cleanup = Object.assign({ mode: "llm", timeout_ms: 1500 }, d.stt.cleanup, { model: name })
   else
     d.translation = Object.assign({}, d.translation, { model: name })
 }
@@ -141,6 +158,7 @@ function rename(d, index, text, from) {
   if (d.stt.model === from) d.stt.model = name
   if (d.reviewer && d.reviewer.model === from) d.reviewer.model = name
   if (d.translation && d.translation.model === from) d.translation.model = name
+  if (d.stt.cleanup && d.stt.cleanup.model === from) d.stt.cleanup.model = name
   d.actions.forEach(action => { if (action.model === from) action.model = name })
   return name
 }
@@ -217,6 +235,8 @@ function users(draft, name) {
     found.push({ role: "translation" })
   if (chat && draft.reviewer && draft.reviewer.model === name)
     found.push({ role: "reviewer" })
+  if (chat && draft.stt.cleanup && draft.stt.cleanup.mode === "llm" && answers("cleanup", ""))
+    found.push({ role: "cleanup" })
   draft.actions.forEach(action => { if (action.model === name) found.push({ role: "skill", action: action.name }) })
   const uses = chat ? ["chat", "translation"] : ["transcription"]
   draft.kinds.forEach(kind => {
@@ -270,6 +290,11 @@ function normalised(d) {
   next.participants.forEach(person => person.name = trim(person.name))
   next.kinds = next.kinds.map(trim)
   next.stt.languages = next.stt.languages.map(code => code.trim().toLowerCase())
+  next.stt.vocabulary = (next.stt.vocabulary || []).map(term => term.trim()).filter(term => term)
+  next.stt.replacements = (next.stt.replacements || []).map(rule => ({
+    from: (rule.from || "").trim(), to: (rule.to || "").trim(),
+    case_sensitive: !!rule.case_sensitive, whole_word: rule.whole_word !== false
+  })).filter(rule => rule.from || rule.to)
   next.actions.forEach(action => {
     action.name = trim(action.name)
     if (action.model)
@@ -295,6 +320,11 @@ function normalised(d) {
     next.translation.model = trim(next.translation.model)
   if (next.reviewer)
     next.reviewer.model = trim(next.reviewer.model)
+  if (next.stt.cleanup) {
+    next.stt.cleanup.mode = ["off", "local", "llm"].includes(next.stt.cleanup.mode) ? next.stt.cleanup.mode : "off"
+    next.stt.cleanup.model = trim(next.stt.cleanup.model || "")
+    next.stt.cleanup.timeout_ms = Math.min(30000, Math.max(100, Number(next.stt.cleanup.timeout_ms) || 1500))
+  }
   next.contexts = (next.contexts || []).map(slot => Object.assign(slot, { name: trim(slot.name) }))
   next.models.forEach(model => {
     for (const field of ["kinds", "translates"]) {
@@ -320,6 +350,8 @@ function removeModel(d, index) {
   }
   if (d.translation && d.translation.model === name)
     delete d.translation.model
+  if (d.stt.cleanup && d.stt.cleanup.model === name)
+    d.stt.cleanup.model = ""
   d.actions.forEach(action => { if (action.model === name) delete action.model })
 }
 
@@ -342,6 +374,25 @@ function removal(draft, index) {
   if (draft.translation && draft.translation.model === entry.name)
     move("translation", "", null)
   return { moves: moves, reviewerOff: !!draft.reviewer && !!draft.reviewer.enabled && draft.reviewer.model === entry.name }
+}
+
+// What keeps the replacement `rules` from saving: `missing`, the indices of
+// rules with only one side filled, and `repeated`, whether two rules would
+// match the same text the same way (both any case, or both exactly).
+function replacementProblems(rules) {
+  const kept = (rules || []).map(rule => ({
+    from: (rule.from || "").trim(), to: (rule.to || "").trim(), case_sensitive: !!rule.case_sensitive
+  }))
+  const missing = []
+  kept.forEach((rule, i) => { if (!rule.from !== !rule.to) missing.push(i) })
+  const keys = kept.filter(rule => rule.from && rule.to)
+    .map(rule => (rule.case_sensitive ? "=" : "~") + (rule.case_sensitive ? rule.from : rule.from.toLowerCase()))
+  return { missing: missing, repeated: new Set(keys).size !== keys.length }
+}
+
+// Whether a provider's base URL names the on-device transcriber.
+function local(baseUrl) {
+  return (baseUrl || "").trim().replace(/\/+$/, "") === "local"
 }
 
 // What keeps the draft `d` from saving, each on the field it concerns, in the
@@ -378,11 +429,16 @@ function problems(d) {
   d.providers.forEach((provider, i) => {
     if (!provider.base_url.trim())
       add("providers." + i + ".base_url", "settings.error_base_url")
+    if (local(provider.base_url) && provider.secret)
+      add("providers." + i + ".secret", "settings.error_local_secret")
     if (provider.secret && !listed(d, "secrets").includes(provider.secret))
       add("providers." + i + ".secret", "settings.error_secret_unknown")
   })
   names(d.models.map(model => model.name), i => "models." + i + ".name", true)
   d.models.forEach((model, i) => {
+    const provider = d.providers.find(provider => provider.name === model.provider)
+    if (provider && local(provider.base_url) && model.type !== "transcription")
+      add("models." + i + ".provider", "settings.error_local_model")
     if (!listed(d, "providers").includes(model.provider))
       add("models." + i + ".provider", "settings.error_provider_pick")
     if (!model.model.trim())
@@ -392,6 +448,21 @@ function problems(d) {
   if (!languages.length || languages.some(code => code !== "auto" && !/^[a-z]{2,3}$/.test(code))
       || new Set(languages).size !== languages.length || !languages.includes(d.stt.language))
     add("stt.languages", "settings.invalid_languages")
+  const vocabulary = (d.stt.vocabulary || []).map(term => term.trim())
+  if (vocabulary.some(term => !term) || new Set(vocabulary.map(term => term.toLowerCase())).size !== vocabulary.length)
+    add("stt.vocabulary", "settings.invalid_vocabulary")
+  const replacement = replacementProblems(d.stt.replacements)
+  replacement.missing.forEach(i => add("stt.replacements." + i, "settings.invalid_replacements"))
+  if (replacement.repeated)
+    add("stt.replacements", "settings.invalid_replacements")
+  if (d.stt.cleanup) {
+    const timeout = Number(d.stt.cleanup.timeout_ms)
+    if (!(timeout >= 100 && timeout <= 30000))
+      add("stt.cleanup.timeout_ms", "settings.invalid_cleanup")
+    const model = (d.stt.cleanup.model || "").trim()
+    if (d.stt.cleanup.mode === "llm" && model && !typed("chat").includes(model))
+      add("stt.cleanup.model", "settings.invalid_cleanup")
+  }
   // A default may name no model, as before any is registered; one it names is registered.
   if (d.stt.model.trim() && !typed("transcription").includes(d.stt.model.trim()))
     add("stt.model", "settings.invalid_transcriber")

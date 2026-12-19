@@ -77,6 +77,101 @@ fn default_languages() -> Vec<String> {
     ["auto", "pt", "en", "es"].map(String::from).to_vec()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One rewrite of a finalized transcription line: the text often misheard and
+/// how to write it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementRule {
+    /// The text as transcription gets it wrong.
+    pub from: String,
+    /// What to write instead.
+    pub to: String,
+    /// Match `from` as written; otherwise any case matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub case_sensitive: bool,
+    /// Match whole words only, never inside a longer one.
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub whole_word: bool,
+}
+
+impl ReplacementRule {
+    /// The rule the replacement engine applies.
+    fn rule(&self) -> crate::domain::replacements::Rule {
+        crate::domain::replacements::Rule {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+        }
+    }
+}
+
+/// Whether finalized lines are cleaned after transcription.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupMode {
+    /// Lines are kept as transcription wrote them.
+    #[default]
+    Off,
+    /// The on-device tagger removes fillers and stutters and fixes punctuation,
+    /// in English only.
+    Local,
+    /// A chat model removes fillers and stutters and fixes punctuation.
+    Llm,
+}
+
+/// The shortest and longest timeout a cleanup may take, in milliseconds.
+pub const CLEANUP_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 100..=30_000;
+
+/// The default timeout of one line's cleanup, in milliseconds.
+pub const DEFAULT_CLEANUP_TIMEOUT_MS: u64 = 1_500;
+
+fn default_cleanup_timeout_ms() -> u64 {
+    DEFAULT_CLEANUP_TIMEOUT_MS
+}
+
+fn is_default_cleanup_timeout(ms: &u64) -> bool {
+    *ms == DEFAULT_CLEANUP_TIMEOUT_MS
+}
+
+/// The cleanup of finalized lines: how it runs, with which chat model, and
+/// how long one line may take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupConfig {
+    #[serde(default)]
+    pub mode: CleanupMode,
+    /// The name of a registered chat model; empty takes the first usable one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// How long one line may take to clean before it is kept as it was.
+    #[serde(
+        default = "default_cleanup_timeout_ms",
+        skip_serializing_if = "is_default_cleanup_timeout"
+    )]
+    pub timeout_ms: u64,
+}
+
+impl CleanupConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            mode: CleanupMode::Off,
+            model: String::new(),
+            timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
+        }
+    }
+}
+
 /// Transcription: the model that transcribes sessions whose kind names none, and
 /// the language it hears.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +186,16 @@ pub struct SttConfig {
     /// Languages offered by the overlay's picker.
     #[serde(default = "default_languages")]
     pub languages: Vec<String>,
+    /// Words and names transcription is biased toward, the user's glossary;
+    /// the names of the people they have named are sent beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
+    /// What finalized lines are rewritten with, in order, live or imported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<ReplacementRule>,
+    /// What finalized lines are cleaned with after they are kept.
+    #[serde(default, skip_serializing_if = "CleanupConfig::is_default")]
+    pub cleanup: CleanupConfig,
 }
 
 /// Where a provider's key comes from.
@@ -132,6 +237,14 @@ impl SttConfig {
     fn default_language() -> String {
         "pt".into()
     }
+
+    /// The replacement rules the transcript engine applies, in order.
+    pub fn replacement_rules(&self) -> Vec<crate::domain::replacements::Rule> {
+        self.replacements
+            .iter()
+            .map(ReplacementRule::rule)
+            .collect()
+    }
 }
 
 impl Default for SttConfig {
@@ -140,6 +253,9 @@ impl Default for SttConfig {
             model: String::new(),
             language: Self::default_language(),
             languages: default_languages(),
+            vocabulary: Vec::new(),
+            replacements: Vec::new(),
+            cleanup: CleanupConfig::default(),
         }
     }
 }
@@ -150,8 +266,8 @@ impl Default for SttConfig {
 pub enum ModelType {
     /// Answers: the assistant, the reviewer, actions.
     Chat,
-    /// Turns speech into lines: an OpenAI-compatible endpoint, or a streaming one
-    /// by its wss:// URL.
+    /// Turns speech into lines: an OpenAI-compatible endpoint, a streaming one
+    /// by its wss:// URL, or the on-device transcriber at `local`.
     Transcription,
 }
 
@@ -188,6 +304,8 @@ impl SecretConfig {
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub name: String,
+    /// An `http(s)://` or `ws(s)://` address, or `local` for the on-device
+    /// transcriber.
     pub base_url: String,
     /// The name of its secret; a server on the LAN has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -428,6 +546,8 @@ struct UiTable {
     tray: bool,
     #[serde(default)]
     notifications: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detect_calls: bool,
     #[serde(default)]
     appearance: AppearanceConfig,
 }
@@ -445,6 +565,7 @@ impl Default for UiTable {
             hide_from_share: false,
             tray: false,
             notifications: false,
+            detect_calls: false,
             appearance: AppearanceConfig::default(),
         }
     }
@@ -545,6 +666,9 @@ pub struct Config {
     /// The daemon tells the desktop's notifications what the windows would
     /// show while no eco window is active.
     pub notifications: bool,
+    /// The daemon looks for calls going on and prompts once per call, through
+    /// the desktop's notifications; it never starts a session by itself.
+    pub detect_calls: bool,
     pub appearance: AppearanceConfig,
     pub update: UpdateConfig,
     /// Keys -> the `eco window` command they run, registered on Windows;
@@ -667,6 +791,7 @@ impl Config {
             hide_from_share: raw.ui.hide_from_share,
             tray: raw.ui.tray,
             notifications: raw.ui.notifications,
+            detect_calls: raw.ui.detect_calls,
             appearance: raw.ui.appearance,
             update: raw.update,
             shortcuts: raw.shortcuts,
@@ -699,6 +824,7 @@ impl Config {
                 hide_from_share: self.hide_from_share,
                 tray: self.tray,
                 notifications: self.notifications,
+                detect_calls: self.detect_calls,
                 appearance: self.appearance.clone(),
             },
             update: self.update.clone(),
@@ -765,6 +891,30 @@ impl Config {
             .any(|m| m.model.trim().is_empty() || !providers.contains(&&m.provider))
         {
             return fail("a model needs a registered provider and the provider's model id");
+        }
+        // A local provider reaches no service: it runs the on-device model, so
+        // it needs no key and serves only the models eco has here.
+        let local = crate::adapters::stt_local::is_local;
+        if self
+            .providers
+            .iter()
+            .any(|p| local(&p.base_url) && p.secret.is_some())
+        {
+            return fail("a local provider needs no secret");
+        }
+        for model in &self.models {
+            let Some((provider, _)) = self.provider(&model.provider) else {
+                continue;
+            };
+            if !local(&provider.base_url) {
+                continue;
+            }
+            if model.kind != ModelType::Transcription {
+                return fail("a local provider serves only transcription models");
+            }
+            if !crate::adapters::stt_local::MODELS.contains(&model.model.as_str()) {
+                return fail("a local transcription model is whisper-base");
+            }
         }
         if self.models.iter().any(|m| {
             m.kind == ModelType::Transcription && (!m.extra.is_empty() || m.reasoning.is_some())
@@ -863,6 +1013,51 @@ impl Config {
                 "language {:?} is not in languages",
                 stt.language
             )));
+        }
+        if stt.vocabulary.iter().any(|term| {
+            term.trim() != term || term.is_empty() || term.chars().any(char::is_control)
+        }) {
+            return fail(
+                "vocabulary terms must be trimmed, not empty and without control characters",
+            );
+        }
+        let terms: Vec<String> = stt
+            .vocabulary
+            .iter()
+            .map(|term| term.to_lowercase())
+            .collect();
+        if !distinct(&terms) {
+            return fail("vocabulary terms must not repeat, whatever their case");
+        }
+        for rule in &stt.replacements {
+            let plain = |text: &str| {
+                text.trim() == text && !text.is_empty() && !text.chars().any(char::is_control)
+            };
+            if !plain(&rule.from) || !plain(&rule.to) {
+                return fail(
+                    "replacement rules must be trimmed, not empty and without control characters",
+                );
+            }
+        }
+        // A misheard text appears once per sensitivity: case-insensitive rules
+        // compare without case, case-sensitive ones as written.
+        let mut misheard = HashSet::new();
+        for rule in &stt.replacements {
+            let key = match rule.case_sensitive {
+                true => format!("={}", rule.from),
+                false => format!("~{}", rule.from.to_lowercase()),
+            };
+            if !misheard.insert(key) {
+                return fail("replacement rules must not repeat a misheard text");
+            }
+        }
+        let cleanup = &stt.cleanup;
+        if !CLEANUP_TIMEOUT_MS.contains(&cleanup.timeout_ms) {
+            return fail("cleanup timeout is between 100 and 30000 ms");
+        }
+        if cleanup.mode == CleanupMode::Llm && !cleanup.model.is_empty() && unknown(&cleanup.model)
+        {
+            return fail("cleanup must name a registered chat model");
         }
         let names: Vec<&String> = self.participants.iter().map(|p| &p.name).collect();
         if !distinct(&names) || names.iter().any(|name| name.trim().is_empty()) {
@@ -1811,6 +2006,205 @@ mod tests {
         let config = from_old(with("stt", json!({"model": "whisper"}))).unwrap();
         assert_eq!(config.stt.languages, ["auto", "pt", "en", "es"]);
         assert_eq!(config.stt.language, "pt");
+        assert_eq!(config.stt.vocabulary, Vec::<String>::new());
+        assert_eq!(config.stt.replacements, Vec::<ReplacementRule>::new());
+    }
+
+    #[test]
+    fn vocabulary_round_trips_and_must_be_trimmed_unique_and_plain() {
+        let config = from_old(with(
+            "stt",
+            json!({"model": "whisper", "vocabulary": ["Kubernetes", "São Paulo", "Acme-2"]}),
+        ))
+        .unwrap();
+        assert_eq!(config.stt.vocabulary, ["Kubernetes", "São Paulo", "Acme-2"]);
+        assert_eq!(from_old(config.to_value()).unwrap(), config);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        assert_eq!(load(&path).unwrap().stt.vocabulary, config.stt.vocabulary);
+        // An empty glossary writes no line at all.
+        let plain = from_old(raw()).unwrap();
+        save(&plain, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("vocabulary"));
+        let cases = [
+            (json!([" Kubernetes"]), "trimmed"),
+            (json!([""]), "trimmed"),
+            (json!(["two\nlines"]), "control"),
+            (json!(["Ana", "ana"]), "repeat"),
+        ];
+        for (vocabulary, message) in cases {
+            let error = error_of(with(
+                "stt",
+                json!({"model": "whisper", "vocabulary": vocabulary}),
+            ));
+            assert!(error.contains(message), "{error:?} lacks {message:?}");
+        }
+    }
+
+    #[test]
+    fn replacements_round_trip_with_their_defaults_and_must_be_plain_and_unique() {
+        let rules = json!([
+            {"from": "Kubernets", "to": "Kubernetes"},
+            {"from": "São", "to": "Sao", "case_sensitive": true, "whole_word": false}
+        ]);
+        let config = from_old(with(
+            "stt",
+            json!({"model": "whisper", "replacements": rules}),
+        ))
+        .unwrap();
+        assert_eq!(
+            config.stt.replacements[0],
+            ReplacementRule {
+                from: "Kubernets".into(),
+                to: "Kubernetes".into(),
+                case_sensitive: false,
+                whole_word: true
+            }
+        );
+        assert_eq!(
+            config.stt.replacements[1],
+            ReplacementRule {
+                from: "São".into(),
+                to: "Sao".into(),
+                case_sensitive: true,
+                whole_word: false
+            }
+        );
+        assert_eq!(from_old(config.to_value()).unwrap(), config);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[[stt.replacements]]"));
+        // What differs from a default is written; the defaults are not.
+        assert_eq!(written.matches("case_sensitive = true").count(), 1);
+        assert_eq!(written.matches("whole_word = false").count(), 1);
+        assert!(!written.contains("case_sensitive = false"));
+        assert!(!written.contains("whole_word = true"));
+        assert_eq!(
+            load(&path).unwrap().stt.replacements,
+            config.stt.replacements
+        );
+        // An empty list writes no line at all.
+        let plain = from_old(raw()).unwrap();
+        save(&plain, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("replacements"));
+        let cases = [
+            (
+                json!([{"from": " Kubernets", "to": "Kubernetes"}]),
+                "trimmed",
+            ),
+            (json!([{"from": "Kubernets", "to": ""}]), "trimmed"),
+            (json!([{"from": "two\nlines", "to": "x"}]), "control"),
+            (
+                json!([{"from": "Kubernets", "to": "a"}, {"from": "kubernets", "to": "b"}]),
+                "repeat",
+            ),
+            (
+                json!([
+                    {"from": "Eco", "to": "a", "case_sensitive": true},
+                    {"from": "Eco", "to": "b", "case_sensitive": true}
+                ]),
+                "repeat",
+            ),
+        ];
+        for (replacements, message) in cases {
+            let error = error_of(with(
+                "stt",
+                json!({"model": "whisper", "replacements": replacements}),
+            ));
+            assert!(error.contains(message), "{error:?} lacks {message:?}");
+        }
+        // The same text may be replaced once matching any case and once exactly.
+        let both = json!([
+            {"from": "Eco", "to": "a"},
+            {"from": "Eco", "to": "b", "case_sensitive": true}
+        ]);
+        assert!(
+            from_old(with(
+                "stt",
+                json!({"model": "whisper", "replacements": both})
+            ))
+            .is_ok()
+        );
+        // Unknown fields are refused.
+        let unknown = json!([{"from": "a", "to": "b", "regex": true}]);
+        let error = error_of(with(
+            "stt",
+            json!({"model": "whisper", "replacements": unknown}),
+        ));
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_defaults_to_off_and_writes_nothing() {
+        let config = from_old(raw()).unwrap();
+        assert_eq!(config.stt.cleanup, CleanupConfig::default());
+        assert_eq!(config.stt.cleanup.mode, CleanupMode::Off);
+        assert_eq!(config.stt.cleanup.timeout_ms, DEFAULT_CLEANUP_TIMEOUT_MS);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("cleanup"));
+    }
+
+    #[test]
+    fn cleanup_round_trips_and_names_a_registered_chat_model() {
+        let cleanup = json!({"mode": "llm", "model": "grok", "timeout_ms": 2500});
+        let config =
+            from_old(with("stt", json!({"model": "whisper", "cleanup": cleanup}))).unwrap();
+        assert_eq!(
+            config.stt.cleanup,
+            CleanupConfig {
+                mode: CleanupMode::Llm,
+                model: "grok".into(),
+                timeout_ms: 2500,
+            }
+        );
+        assert_eq!(config.stt.cleanup.mode, CleanupMode::Llm);
+        assert_eq!(from_old(config.to_value()).unwrap(), config);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&config, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[stt.cleanup]"), "{written}");
+        assert!(written.contains("mode = \"llm\""), "{written}");
+        assert_eq!(load(&path).unwrap().stt.cleanup, config.stt.cleanup);
+        // A registered chat model is the only kind it may name.
+        for cleanup in [
+            json!({"mode": "llm", "model": "whisper"}),
+            json!({"mode": "llm", "model": "gone"}),
+        ] {
+            let error = error_of(with("stt", json!({"model": "whisper", "cleanup": cleanup})));
+            assert!(error.contains("cleanup"), "{error}");
+            assert!(error.contains("chat"), "{error}");
+        }
+        for timeout in [0, 99, 30_001] {
+            let error = error_of(with(
+                "stt",
+                json!({"model": "whisper", "cleanup": {"timeout_ms": timeout}}),
+            ));
+            assert!(error.contains("cleanup timeout"), "{error}");
+        }
+        let error = error_of(with(
+            "stt",
+            json!({"model": "whisper", "cleanup": {"mode": "cloud"}}),
+        ));
+        assert!(error.contains("unknown variant"), "{error}");
+        // Local runs on device and needs no chat model at all.
+        let local = from_old(with(
+            "stt",
+            json!({"model": "whisper", "cleanup": {"mode": "local"}}),
+        ))
+        .unwrap();
+        assert_eq!(local.stt.cleanup.mode, CleanupMode::Local);
+        assert_eq!(from_old(local.to_value()).unwrap(), local);
+        let error = error_of(with(
+            "stt",
+            json!({"model": "whisper", "cleanup": {"regex": true}}),
+        ));
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]
@@ -1907,6 +2301,25 @@ mod tests {
         assert!(!config.tray);
         assert!(from_old(config.to_value()).unwrap().notifications);
         assert!(error_of(with("ui", json!({"notifications": "yes"}))).contains("invalid config"));
+    }
+
+    #[test]
+    fn call_detection_defaults_to_off_and_round_trips() {
+        assert!(!from_old(raw()).unwrap().detect_calls);
+        let config = from_old(with("ui", json!({"detect_calls": true}))).unwrap();
+        assert!(config.detect_calls);
+        assert!(!config.notifications);
+        assert!(from_old(config.to_value()).unwrap().detect_calls);
+        assert!(error_of(with("ui", json!({"detect_calls": "yes"}))).contains("invalid config"));
+        // Off is left out of the file; on is written and read back.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&from_old(raw()).unwrap(), &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("detect_calls"));
+        save(&config, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("detect_calls = true"), "{written}");
+        assert!(load(&path).unwrap().detect_calls);
     }
 
     #[test]
@@ -2059,6 +2472,39 @@ mod tests {
         assert!(error_of(value).contains("model id"));
         assert_eq!(Key::of(Some("X"), Some(" "), None), Key::Env("X"));
         assert_eq!(Key::of(None, None, Some(" ")), Key::None);
+    }
+
+    #[test]
+    fn a_local_provider_needs_no_secret_and_serves_only_whisper_base() {
+        let local = |models: Value| {
+            json!({
+                "providers": [{"name": "on-device", "base_url": "local"}],
+                "models": models,
+            })
+        };
+        let small = json!([
+            {"name": "small", "type": "transcription", "provider": "on-device", "model": "whisper-base"},
+        ]);
+        let config = Config::from_value(local(small.clone())).unwrap();
+        let resolved = config.resolved();
+        assert_eq!(resolved[0].base_url, "local");
+        assert_eq!(resolved[0].key(), Key::None);
+        assert_eq!(Config::from_value(config.to_value()).unwrap(), config);
+        // With a secret, it is refused: nothing is reached to carry one.
+        let mut value = local(small.clone());
+        value["secrets"] = json!([{"name": "key", "env": "ECO_TEST_LOCAL_KEY"}]);
+        value["providers"][0]["secret"] = json!("key");
+        assert!(error_of(value).contains("needs no secret"));
+        // It serves transcription only.
+        let chat = json!([{"name": "m", "type": "chat", "provider": "on-device", "model": "whisper-base"}]);
+        assert!(error_of(local(chat)).contains("only transcription models"));
+        // And only the model eco has here.
+        let other = json!([{"name": "w", "type": "transcription", "provider": "on-device", "model": "whisper-large-v3"}]);
+        assert!(error_of(local(other)).contains("whisper-base"));
+        // Another provider keeps every old rule.
+        let mut remote = local(small);
+        remote["providers"][0]["base_url"] = json!(" ");
+        assert!(error_of(remote).contains("needs a base URL"));
     }
 
     #[test]

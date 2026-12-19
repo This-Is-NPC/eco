@@ -22,6 +22,15 @@ TestCase {
     return Draft.problems(d).map(found => found.path)
   }
 
+  // An interface switch left out of the saved config is off; one saved true is on.
+  function test_interface_switches_default_to_off() {
+    const d = draft([], "", "")
+    d.ui = { notifications: true }
+    verify(Draft.interfaceOn(d, "notifications"))
+    verify(!Draft.interfaceOn(d, "detect_calls"))
+    verify(!Draft.interfaceOn({}, "detect_calls"))
+  }
+
   function test_no_models_and_no_defaults_save() {
     compare(paths(draft([], "", "")), [])
   }
@@ -64,6 +73,20 @@ TestCase {
     d.secrets.push({ name: "k", env: "KEY" })
     d.providers.push({ name: "p", base_url: "http://p", secret: "gone" }, { name: "q", base_url: " ", secret: "k" })
     compare(paths(d), ["providers.2.secret", "providers.3.base_url", "models.0.provider"])
+  }
+
+  // The on-device transcriber reaches no service: its provider carries no
+  // secret, and it serves transcription models only.
+  function test_a_local_provider_needs_no_secret_and_only_transcribes() {
+    const d = draft([{ name: "w", type: "transcription", provider: "on-device", model: "whisper-base" }], "", "")
+    d.secrets.push({ name: "k", env: "KEY" })
+    d.providers.push({ name: "on-device", base_url: "local/" })
+    compare(paths(d), [])
+    d.providers[2].secret = "k"
+    compare(paths(d), ["providers.2.secret"])
+    d.providers[2].secret = undefined
+    d.models[0].type = "chat"
+    compare(paths(d), ["models.0.provider"])
   }
 
   function test_a_secret_has_exactly_one_reference() {
@@ -223,16 +246,48 @@ TestCase {
     d.participants = [{ name: " Ana " }]
     d.kinds = [" meeting "]
     d.stt.languages = [" EN "]
+    d.stt.vocabulary = [" Kubernetes ", "", "Kubernetes", "Ana"]
     d.actions = [{ name: " ask ", model: " m " }]
     d.translation = { model: " m " }
     d.reviewer = { enabled: true, model: " m " }
     d.contexts = [{ name: " notes ", kinds: [] }]
     const next = Draft.normalised(d)
-    compare([next.participants[0].name, next.kinds, next.stt.languages, next.actions[0].name, next.actions[0].model,
+    compare([next.participants[0].name, next.kinds, next.stt.languages, next.stt.vocabulary, next.actions[0].name, next.actions[0].model,
       next.models[0].name, next.models[0].model, next.llm.model, next.stt.model, next.translation.model,
       next.reviewer.model, next.contexts[0].name, next.models[0].kinds, next.models[0].translates],
-      ["Ana", ["meeting"], ["en"], "ask", "m", "m", "id", "m", "w", "m", "m", "notes", ["meeting"], undefined])
+      ["Ana", ["meeting"], ["en"], ["Kubernetes", "Kubernetes", "Ana"], "ask", "m", "m", "id", "m", "w", "m", "m", "notes", ["meeting"], undefined])
     compare(d.models[0].name, " m ")
+  }
+
+  // A glossary saves trimmed; it is refused while a term is empty or two are
+  // the same without case.
+  function test_vocabulary_terms_are_saved_trimmed_and_must_differ() {
+    const d = draft([], "", "")
+    d.stt.vocabulary = [" Kubernetes", "Ana"]
+    compare(paths(d), [])
+    d.stt.vocabulary = ["", "Ana"]
+    compare(paths(d), ["stt.vocabulary"])
+    d.stt.vocabulary = ["ana", "Ana"]
+    compare(paths(d), ["stt.vocabulary"])
+  }
+
+  // A replacement list saves trimmed with both flags filled, blank rows gone;
+  // it is refused while a rule misses a side or two would match the same text
+  // the same way.
+  function test_replacements_are_saved_trimmed_and_must_be_complete_and_unique() {
+    const d = draft([], "", "")
+    d.stt.replacements = [{ from: " Kubernets ", to: " Kubernetes " }, { from: " ", to: "" }]
+    compare(paths(d), [])
+    compare(Draft.normalised(d).stt.replacements, [{ from: "Kubernets", to: "Kubernetes", case_sensitive: false, whole_word: true }])
+    d.stt.replacements = [{ from: "Kubernets", to: "" }]
+    compare(paths(d), ["stt.replacements.0"])
+    d.stt.replacements = [{ from: "Eco", to: "a" }, { from: "eco", to: "b" }]
+    compare(paths(d), ["stt.replacements"])
+    // Matching case exactly is another way to match, so it may repeat.
+    d.stt.replacements = [{ from: "Eco", to: "a" }, { from: "Eco", to: "b", case_sensitive: true }]
+    compare(paths(d), [])
+    d.stt.replacements = [{ from: "a", to: "b", whole_word: false }]
+    compare(Draft.normalised(d).stt.replacements, [{ from: "a", to: "b", case_sensitive: false, whole_word: false }])
   }
 
   // An item's edit is made again on a saved config another save changed, only
@@ -266,5 +321,76 @@ TestCase {
     people.participants = [{ name: "Ana", devices: [] }]
     const again = Draft.rebased(people, base, edited, ["kinds.0"], null, [serve])
     compare([again.models[1].kinds, again.participants.length], [["meeting"], 1])
+  }
+
+  // Cleanup is off until told otherwise; while on, its empty model follows the
+  // chat default, which is then a default for cleanup too.
+  function test_cleanup_defaults_off_and_follows_the_chat_default() {
+    const d = draft(JSON.parse(JSON.stringify(registered)), "", "")
+    d.stt.cleanup = { mode: "llm", model: "", timeout_ms: 1500 }
+    const picked = { transcription: "w", chat: "m", translation: "m", review: "m", cleanup: "m",
+      automatic: ["transcription", "translation", "review", "cleanup"] }
+    const shown = Draft.resolved(d, picked)
+    compare(shown.automatic, ["transcription", "translation", "review", "cleanup"])
+    compare(shown.draft.stt.cleanup.model, "m")
+    compare(Draft.defaults(shown.draft, "m").map(entry => entry.use), ["translation", "review", "cleanup"])
+    verify(Draft.users(shown.draft, "m").some(entry => entry.role === "cleanup"))
+    compare([d.stt.cleanup.model, d.stt.cleanup.mode], ["", "llm"])
+    Draft.makeDefault(d, "cleanup", "m")
+    compare(d.stt.cleanup, { mode: "llm", model: "m", timeout_ms: 1500 })
+    // A model renamed or removed follows in the cleanup model.
+    d.models[1].name = "m"
+    compare(Draft.rename(d, 1, "fast", "m"), "fast")
+    compare(d.stt.cleanup.model, "fast")
+    Draft.removeModel(d, 1)
+    compare(d.stt.cleanup.model, "")
+  }
+
+  // Local cleanup runs on this device with no chat model: it follows no chat
+  // default and names none.
+  function test_local_cleanup_needs_no_chat_model() {
+    const d = draft(JSON.parse(JSON.stringify(registered)), "", "")
+    d.stt.cleanup = { mode: "local", model: "", timeout_ms: 1500 }
+    // The daemon names no cleanup model while cleanup is local.
+    const picked = { transcription: "w", chat: "m", translation: "m", review: "m", cleanup: "",
+      automatic: ["transcription", "translation", "review"] }
+    const shown = Draft.resolved(d, picked)
+    compare(shown.automatic, ["transcription", "translation", "review"])
+    compare(shown.draft.stt.cleanup.model, "")
+    compare(Draft.defaults(shown.draft, "m").map(entry => entry.use), ["translation", "review"])
+    verify(!Draft.users(shown.draft, "m").some(entry => entry.role === "cleanup"))
+  }
+
+  // Cleanup names a registered chat model when it names one, and its timeout
+  // stays within what the daemon takes.
+  function test_cleanup_names_a_registered_chat_model_and_a_sane_timeout() {
+    const d = draft(registered, "", "")
+    d.stt.cleanup = { mode: "llm", model: "gone", timeout_ms: 1500 }
+    compare(paths(d), ["stt.cleanup.model"])
+    d.stt.cleanup = { mode: "llm", model: "m", timeout_ms: 50 }
+    compare(paths(d), ["stt.cleanup.timeout_ms"])
+    d.stt.cleanup = { mode: "llm", model: "m", timeout_ms: 30001 }
+    compare(paths(d), ["stt.cleanup.timeout_ms"])
+    d.stt.cleanup = { mode: "off", model: "m", timeout_ms: 1500 }
+    compare(paths(d), [])
+    // Local names no chat model, so one that is gone is no problem; its
+    // timeout still is.
+    d.stt.cleanup = { mode: "local", model: "gone", timeout_ms: 1500 }
+    compare(paths(d), [])
+    d.stt.cleanup = { mode: "local", model: "", timeout_ms: 50 }
+    compare(paths(d), ["stt.cleanup.timeout_ms"])
+  }
+
+  // A cleanup saves trimmed, with a known mode and a timeout in bounds.
+  function test_cleanup_is_saved_trimmed_and_within_bounds() {
+    const d = draft([], "", "")
+    d.stt.cleanup = { mode: "llm", model: " m ", timeout_ms: 50000 }
+    compare(Draft.normalised(d).stt.cleanup, { mode: "llm", model: "m", timeout_ms: 30000 })
+    d.stt.cleanup = { mode: "local", model: "", timeout_ms: 1500 }
+    compare(Draft.normalised(d).stt.cleanup, { mode: "local", model: "", timeout_ms: 1500 })
+    d.stt.cleanup = { mode: "other", model: "", timeout_ms: 5 }
+    compare(Draft.normalised(d).stt.cleanup, { mode: "off", model: "", timeout_ms: 100 })
+    delete d.stt.cleanup
+    compare(Draft.normalised(d).stt.cleanup, undefined)
   }
 }

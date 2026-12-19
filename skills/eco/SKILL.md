@@ -74,6 +74,7 @@ eco sessions --search "prazo do contrato"  # sessions whose title, tags, lines, 
 eco show <id>             # {session, timeline, speakers}; session has path and bytes
 eco translate <id> --lang en  # translate its lines and answers from now on (--off stops)
 eco export <id> > a.vtt   # the transcript as WebVTT on stdout (not JSON)
+eco export <id> --format md > a.md  # the whole session as Markdown: title, details, lines, notes, kept answers
 ```
 
 A session's `cost` is in USD, as the providers reported it: `llm_usd`,

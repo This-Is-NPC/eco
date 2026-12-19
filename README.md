@@ -32,8 +32,8 @@ off again. `VERSION=0.1.0` picks a release other than the latest.
 
 The package puts the binary, its window, the Hyprland rules and keys, the
 launcher and icon, the licence and a user service (written and not enabled) on
-the machine. It also installs completions of `eco` for bash, zsh and fish. `eco setup --harnesses agents,claude-code` then downloads the VAD
-and speaker models, adds the one line to `~/.config/hypr/bindings.lua` that
+the machine. It also installs completions of `eco` for bash, zsh and fish. `eco setup --harnesses agents,claude-code` then downloads the VAD,
+speaker and overlap-segmentation models, adds the one line to `~/.config/hypr/bindings.lua` that
 loads the Hyprland rules, and publishes the `eco` skill for agents. **Removing the package keeps the
 config, the sessions, the people, the models and the agent skill** — removing
 the program is not a reason to lose a year of meetings.
@@ -89,7 +89,8 @@ Then, in the window:
    `ELEVEN_LABS_API_KEY`, `GROQ_API_KEY`, or one of yours named `ECO_<NAME>`,
    kept in `~/.config/uwsm/env` — or your omapass keyring; **PICK A KEY**
    lists the names); a provider is an address and the secret its requests
-   carry; a model is registered once on a provider, chat or transcription.
+   carry, or `local` for the transcriber on this machine; a model is
+   registered once on a provider, chat or transcription.
    eco adds entries for OpenRouter, Deepgram, ElevenLabs and Groq when it first runs,
    which you edit or delete like your own, so with only a key set a session already transcribes and answers. In Models, pick
    one and press **DEFAULT FOR TRANSCRIPTION** or **DEFAULT FOR CHAT**; **TEST**

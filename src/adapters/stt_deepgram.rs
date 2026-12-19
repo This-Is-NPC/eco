@@ -12,37 +12,72 @@ use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::adapters::http;
+use crate::adapters::query;
 use crate::adapters::stt_openai::wav_bytes;
 use crate::adapters::websocket::{self, Protocol, Reading};
+use crate::domain::vocabulary;
 use crate::ports::{
     BillingError, Frame, Heard, Phrase, SAMPLE_RATE, SpeechToText, StreamingSpeechToText,
     Transcript, TranscriptionBilling, TranscriptionError, Word,
 };
+
+/// Deepgram takes `keyterm` on Nova-3 only, at most 100 terms and 500 tokens
+/// per request; these stay well under both so a long glossary never fails one.
+const MAX_KEYTERMS: usize = 100;
+const MAX_KEYTERM_CHARS: usize = 50;
+const MAX_KEYTERM_TOTAL: usize = 400;
 
 pub struct DeepgramTranscriber {
     base_url: String,
     model: String,
     /// `None` lets Deepgram detect the language ("auto").
     language: Option<String>,
+    vocabulary: Vec<String>,
     key: Option<String>,
 }
 
 impl DeepgramTranscriber {
-    pub fn new(base_url: &str, model: &str, language: &str, key: Option<String>) -> Self {
+    pub fn new(
+        base_url: &str,
+        model: &str,
+        language: &str,
+        vocabulary: Vec<String>,
+        key: Option<String>,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             model: model.into(),
             language: (language != "auto").then(|| language.into()),
+            vocabulary,
             key,
         }
     }
 
+    /// The glossary terms this model takes, as keyterms: none for a model that
+    /// does not accept them (Nova-2 and older take `keywords` instead).
+    fn keyterms(&self) -> Vec<&str> {
+        if !self.model.starts_with("nova-3") {
+            return Vec::new();
+        }
+        vocabulary::capped(
+            &self.vocabulary,
+            MAX_KEYTERMS,
+            MAX_KEYTERM_CHARS,
+            MAX_KEYTERM_TOTAL,
+        )
+    }
+
     fn query(&self) -> String {
         let language = self.language.as_deref().unwrap_or("multi");
-        format!(
+        let mut query = format!(
             "model={}&language={language}&punctuate=true&smart_format=true",
             self.model
-        )
+        );
+        for term in self.keyterms() {
+            query.push_str("&keyterm=");
+            query.push_str(&query::value(term));
+        }
+        query
     }
 
     fn url(&self) -> String {
@@ -460,8 +495,13 @@ mod tests {
                 request: Some("5f0c".into()),
             }
         );
-        let stt =
-            DeepgramTranscriber::new("wss://api.deepgram.com/v1/listen", "nova-3", "pt", None);
+        let stt = DeepgramTranscriber::new(
+            "wss://api.deepgram.com/v1/listen",
+            "nova-3",
+            "pt",
+            Vec::new(),
+            None,
+        );
         assert_eq!(
             stt.files_url(),
             "https://api.deepgram.com/v1/listen?model=nova-3&language=pt&punctuate=true&smart_format=true&utterances=true"
@@ -490,8 +530,13 @@ mod tests {
             socket.close(None).await.unwrap();
             bytes
         });
-        let stt =
-            DeepgramTranscriber::new(&format!("ws://{address}/v1/listen"), "nova-3", "pt", None);
+        let stt = DeepgramTranscriber::new(
+            &format!("ws://{address}/v1/listen"),
+            "nova-3",
+            "pt",
+            Vec::new(),
+            None,
+        );
         let frames = futures::stream::iter(vec![vec![0i16; 512]; 3]).boxed();
         let phrases: Vec<_> = StreamingSpeechToText::transcribe(&stt, frames)
             .collect()
@@ -503,8 +548,13 @@ mod tests {
         );
         assert_eq!(server.await.unwrap(), 3 * 512 * 2);
 
-        let nobody =
-            DeepgramTranscriber::new(&format!("ws://{address}/v1/listen"), "nova-3", "pt", None);
+        let nobody = DeepgramTranscriber::new(
+            &format!("ws://{address}/v1/listen"),
+            "nova-3",
+            "pt",
+            Vec::new(),
+            None,
+        );
         let silent = futures::stream::iter(Vec::<Frame>::new()).boxed();
         let failed: Vec<_> = StreamingSpeechToText::transcribe(&nobody, silent)
             .collect()
@@ -540,17 +590,118 @@ mod tests {
 
     #[test]
     fn the_url_carries_the_stream_format() {
-        let stt =
-            DeepgramTranscriber::new("wss://api.deepgram.com/v1/listen", "nova-3", "auto", None);
+        let stt = DeepgramTranscriber::new(
+            "wss://api.deepgram.com/v1/listen",
+            "nova-3",
+            "auto",
+            Vec::new(),
+            None,
+        );
         let url = stt.url();
         assert!(url.starts_with("wss://api.deepgram.com/v1/listen?model=nova-3&language=multi"));
         assert!(url.contains("encoding=linear16&sample_rate=16000&channels=1"));
+        assert!(!url.contains("keyterm"));
+    }
+
+    #[test]
+    fn a_glossary_rides_every_request_as_keyterms() {
+        let stt = DeepgramTranscriber::new(
+            "wss://api.deepgram.com/v1/listen",
+            "nova-3",
+            "pt",
+            vec!["Kubernetes".into(), "São Paulo".into()],
+            None,
+        );
+        let terms = "&keyterm=Kubernetes&keyterm=S%C3%A3o%20Paulo";
+        assert!(stt.url().contains(terms), "{}", stt.url());
+        assert!(stt.files_url().contains(terms), "{}", stt.files_url());
+        assert!(
+            stt.files_url().ends_with("&utterances=true"),
+            "{}",
+            stt.files_url()
+        );
+    }
+
+    #[test]
+    fn only_nova_3_takes_keyterms() {
+        let stt = DeepgramTranscriber::new(
+            "wss://api.deepgram.com/v1/listen",
+            "nova-2",
+            "pt",
+            vec!["Kubernetes".into()],
+            None,
+        );
+        assert!(!stt.url().contains("keyterm"));
+    }
+
+    #[test]
+    fn a_glossary_over_the_limits_is_cut_not_refused() {
+        let mut vocabulary: Vec<String> = (0..300).map(|number| format!("t{number}")).collect();
+        vocabulary.insert(0, "x".repeat(MAX_KEYTERM_CHARS + 1));
+        let stt = DeepgramTranscriber::new(
+            "wss://api.deepgram.com/v1/listen",
+            "nova-3",
+            "pt",
+            vocabulary,
+            None,
+        );
+        let terms = stt.keyterms();
+        assert_eq!(terms.len(), MAX_KEYTERMS);
+        assert!(!terms.contains(&"x".repeat(MAX_KEYTERM_CHARS + 1).as_str()));
+        assert!(
+            terms
+                .iter()
+                .all(|term| term.chars().count() <= MAX_KEYTERM_CHARS)
+        );
+        assert!(terms.iter().map(|term| term.chars().count()).sum::<usize>() <= MAX_KEYTERM_TOTAL);
+        assert!(reqwest::Url::parse(&stt.url()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stream_opens_with_its_keyterms_in_the_url() {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut asked = String::new();
+            // tungstenite fixes the callback's error type.
+            #[allow(clippy::result_large_err)]
+            let seen = |request: &Request, response: Response| {
+                asked = request.uri().to_string();
+                Ok(response)
+            };
+            let mut socket = tokio_tungstenite::accept_hdr_async(socket, seen)
+                .await
+                .unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(&message, Message::Text(text) if text.contains("CloseStream")) {
+                    break;
+                }
+            }
+            let _ = socket.close(None).await;
+            asked
+        });
+        let stt = DeepgramTranscriber::new(
+            &format!("ws://{address}/v1/listen"),
+            "nova-3",
+            "pt",
+            vec!["Kubernetes".into()],
+            None,
+        );
+        let frames = futures::stream::iter(vec![vec![0i16; 512]]).boxed();
+        let _: Vec<_> = StreamingSpeechToText::transcribe(&stt, frames)
+            .collect()
+            .await;
+        let asked = server.await.unwrap();
+        assert!(asked.contains("keyterm=Kubernetes"), "{asked}");
     }
 
     /// A transcriber whose endpoints are the local server at `base` (`http://…/v1`).
-    fn local(base: &str, key: Option<&str>) -> DeepgramTranscriber {
+    fn local(base: &str, key: Option<&str>, vocabulary: Vec<String>) -> DeepgramTranscriber {
         let listen = format!("{}/listen", base.replacen("http://", "ws://", 1));
-        DeepgramTranscriber::new(&listen, "nova-3", "pt", key.map(String::from))
+        DeepgramTranscriber::new(&listen, "nova-3", "pt", vocabulary, key.map(String::from))
     }
 
     #[tokio::test]
@@ -560,7 +711,7 @@ mod tests {
             "results": {"utterances": [{"start": 0.0, "end": 0.5, "transcript": "Oi."}]},
         });
         let (base, seen) = serve_once(200, reply.to_string().into_bytes()).await;
-        let stt = local(&base, Some("dg-key"));
+        let stt = local(&base, Some("dg-key"), vec!["Kubernetes".into()]);
         let heard = SpeechToText::transcribe(&stt, &[0; 160]).await.unwrap();
         assert_eq!(heard.phrases[0].text, "Oi.");
         assert_eq!(heard.request.as_deref(), Some("5f0c"));
@@ -568,6 +719,11 @@ mod tests {
         assert!(
             seen.head
                 .starts_with("POST /v1/listen?model=nova-3&language=pt&")
+        );
+        assert!(
+            seen.head.contains("&keyterm=Kubernetes&utterances=true "),
+            "{}",
+            seen.head
         );
         assert!(seen.head.contains("authorization: Token dg-key"));
         assert!(seen.head.contains("content-type: audio/wav"));
@@ -577,12 +733,12 @@ mod tests {
     #[tokio::test]
     async fn recorded_audio_refused_or_garbled_is_an_error() {
         let (base, _) = serve_once(401, b"{}".to_vec()).await;
-        let refused = SpeechToText::transcribe(&local(&base, None), &[0; 160]).await;
+        let refused = SpeechToText::transcribe(&local(&base, None, Vec::new()), &[0; 160]).await;
         let refused = refused.unwrap_err();
         assert!(refused.why.contains("401"), "{}", refused.why);
         assert_eq!(refused.refusal, Some(crate::ports::Refusal::Credential));
         let (base, _) = serve_once(200, b"<html>".to_vec()).await;
-        let garbled = SpeechToText::transcribe(&local(&base, None), &[0; 160]).await;
+        let garbled = SpeechToText::transcribe(&local(&base, None, Vec::new()), &[0; 160]).await;
         assert!(garbled.is_err());
     }
 
@@ -747,7 +903,8 @@ mod tests {
     async fn stream(said: Vec<String>) -> Vec<Result<Heard, TranscriptionError>> {
         use futures::StreamExt;
         let url = deepgram(said).await;
-        let stt = DeepgramTranscriber::new(&url, "nova-3", "auto", Some("dg-key".into()));
+        let stt =
+            DeepgramTranscriber::new(&url, "nova-3", "auto", Vec::new(), Some("dg-key".into()));
         let frames = futures::stream::iter(vec![vec![0i16; 512]]).boxed();
         StreamingSpeechToText::transcribe(&stt, frames)
             .collect()

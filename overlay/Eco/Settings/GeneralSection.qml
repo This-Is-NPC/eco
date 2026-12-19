@@ -17,7 +17,7 @@ SettingsSection {
 
   // The rows, by group: [group key, [setting ids]].
   readonly property var groups: [
-    ["interface", ["language", "hide_from_share", "tray", "notifications"]],
+    ["interface", ["language", "hide_from_share", "tray", "notifications", "detect_calls"]],
     ["reviewer", ["review", "show_draft"]],
     ["audio", ["drop_echoes", "echo_cancel"]],
     ["answers", ["max_context_chars", "concurrency"]],
@@ -51,6 +51,7 @@ SettingsSection {
     hide_from_share: I18n.t("interface.hide_from_share_tip"),
     tray: I18n.t("interface.tray_tip"),
     notifications: I18n.t("interface.notifications_tip"),
+    detect_calls: I18n.t("interface.detect_calls_tip"),
     review: I18n.t("general.review_tip"),
     show_draft: I18n.t("general.show_draft_tip"),
     drop_echoes: I18n.t("audio.drop_echoes_tip"),
@@ -68,6 +69,7 @@ SettingsSection {
     hide_from_share: I18n.t("interface.hide_from_share"),
     tray: I18n.t("interface.tray"),
     notifications: I18n.t("interface.notifications"),
+    detect_calls: I18n.t("interface.detect_calls"),
     review: I18n.t("general.review"),
     show_draft: I18n.t("general.show_draft"),
     drop_echoes: I18n.t("audio.drop_echoes"),
@@ -250,9 +252,10 @@ SettingsSection {
     const reviewer = config.reviewer || {}
     const audio = Object.assign({ echo_cancel: false, drop_echoes: true }, config.audio)
     return ({
-      hide_from_share: config.ui.hide_from_share === true,
-      tray: config.ui.tray === true,
-      notifications: config.ui.notifications === true,
+      hide_from_share: Draft.interfaceOn(config, "hide_from_share"),
+      tray: Draft.interfaceOn(config, "tray"),
+      notifications: Draft.interfaceOn(config, "notifications"),
+      detect_calls: Draft.interfaceOn(config, "detect_calls"),
       review: reviewer.enabled === true,
       show_draft: reviewer.verbose === true,
       drop_echoes: audio.drop_echoes === true,

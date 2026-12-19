@@ -15,6 +15,8 @@ use tokio::sync::{OnceCell, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::adapters::audio_file::WavFileSource;
+use crate::adapters::cleanup_llm::LlmTranscriptCleaner;
+use crate::adapters::cleanup_tract::TractTranscriptCleaner;
 use crate::adapters::control_socket::{Address, Clients, ControlSocket, Greeting};
 use crate::adapters::credentials::{self, CredentialError};
 use crate::adapters::diarizer_process::{self, Backlog, Diarized, Regions};
@@ -28,12 +30,18 @@ use crate::adapters::releases_github::GitHub;
 use crate::adapters::session_files::{NoSessionFiles, SessionFiles};
 use crate::adapters::stt_deepgram::{self, DeepgramBilling, DeepgramTranscriber};
 use crate::adapters::stt_elevenlabs::{self, ElevenLabsTranscriber};
+use crate::adapters::stt_local::{self, LocalWhisper};
 use crate::adapters::stt_openai::OpenAITranscriber;
 use crate::adapters::terminal::{Terminal, terminal};
 use crate::adapters::vad_silero::{SileroModel, SileroVad};
 use crate::adapters::webvtt;
-use crate::config::{self, Config, ConfigError, Key, ModelType, Resolved, SecretConfig};
-use crate::domain::assistant::{Assistant, ContextSlot, Emit, Model, Reviewer, Setup, Translating};
+use crate::config::{
+    self, CleanupMode, Config, ConfigError, Key, ModelType, Resolved, SecretConfig,
+};
+use crate::domain::assistant::{
+    Assistant, Cleanup, ContextSlot, Emit, Model, Reviewer, Setup, Translating,
+};
+use crate::domain::call_detect;
 use crate::domain::channel::{
     Captured, CapturedStream, Listeners, Reopen, Transcriber, Trouble, Utterance, capture_channel,
     monitor_channel, transcribe,
@@ -45,12 +53,14 @@ use crate::domain::notifications::{Notifications, Texts};
 use crate::domain::segmenter::SegmenterConfig;
 use crate::domain::session::Page;
 use crate::domain::transcribers::{Listening, Transcribers};
+use crate::domain::vocabulary;
 use crate::import;
 use crate::installer;
 use crate::paths;
 use crate::ports::{
-    AudioDevices, AudioError, AudioSource, Device, EchoError, LanguageModel, Notifier, PeopleStore,
-    SessionLog, SpeechToText, StreamingSpeechToText, TranscriptionBilling, WindowControl,
+    AudioDevices, AudioError, AudioSource, CallDetectError, CallDetector, Device, EchoError,
+    LanguageModel, Notifier, PeopleStore, SessionLog, SpeechToText, StreamingSpeechToText,
+    TranscriptionBilling, WindowControl,
 };
 use crate::{automatic, presets};
 
@@ -110,6 +120,20 @@ pub fn removal_notifier() -> Arc<dyn Notifier> {
 #[cfg(windows)]
 pub fn removal_notifier() -> Arc<dyn Notifier> {
     Arc::new(crate::adapters::notify_windows::Toasts::unregistered())
+}
+
+/// The platform's call detection (docs/design.md §15): PipeWire's streams and
+/// Hyprland's windows on Linux.
+#[cfg(target_os = "linux")]
+fn call_detector() -> Arc<dyn CallDetector> {
+    Arc::new(crate::adapters::call_detector_linux::LinuxCalls::default())
+}
+
+/// The platform's call detection (docs/design.md §15): none yet on Windows and
+/// macOS, where it says so instead of finding nothing.
+#[cfg(not(target_os = "linux"))]
+fn call_detector() -> Arc<dyn CallDetector> {
+    Arc::new(crate::adapters::call_detector_unsupported::NoCalls)
 }
 
 /// The texts notifications read: the interface's language pack, in the
@@ -400,17 +424,30 @@ async fn model_key(model: &Resolved) -> Result<Option<String>, Unbuilt> {
 impl Stt {
     /// The transcriber for live audio, or for a `file` — Deepgram streams only
     /// as fast as the audio plays, so a file goes to it segment by segment.
-    async fn build(stt: &Resolved, language: &str, file: bool) -> Result<Self, Unbuilt> {
+    /// `local_model` is where the on-device bundle lives.
+    async fn build(
+        stt: &Resolved,
+        language: &str,
+        file: bool,
+        vocabulary: &[String],
+        local_model: &Path,
+    ) -> Result<Self, Unbuilt> {
+        if stt_local::is_local(&stt.base_url) {
+            let local = LocalWhisper::load(local_model, &stt.model, language, vocabulary)
+                .map_err(|error| Unbuilt::from(error.why))?;
+            return Ok(Self::Segments(Box::new(local)));
+        }
         let key = model_key(stt).await?;
         let base = stt.base_url.trim_end_matches('/');
         if !(base.starts_with("ws://") || base.starts_with("wss://")) {
             let timeout = Duration::from_secs(30);
             let endpoint = Endpoint::new(base, key, timeout).map_err(|e| e.0)?;
-            let stt = OpenAITranscriber::new(endpoint, &stt.model, language);
+            let stt = OpenAITranscriber::new(endpoint, &stt.model, language, vocabulary.to_vec());
             return Ok(Self::Segments(Box::new(stt)));
         }
         if base.contains("deepgram.com") {
-            let deepgram = DeepgramTranscriber::new(base, &stt.model, language, key);
+            let deepgram =
+                DeepgramTranscriber::new(base, &stt.model, language, vocabulary.to_vec(), key);
             return Ok(if file {
                 Self::Segments(Box::new(deepgram))
             } else {
@@ -418,7 +455,8 @@ impl Stt {
             });
         }
         if base.contains("elevenlabs.io") {
-            let scribe = ElevenLabsTranscriber::new(base, &stt.model, language, key);
+            let scribe =
+                ElevenLabsTranscriber::new(base, &stt.model, language, vocabulary.to_vec(), key);
             return Ok(Self::Stream(Box::new(scribe)));
         }
         Err(format!("no streaming transcription known at {base}").into())
@@ -462,17 +500,51 @@ impl Built {
 /// The registered transcription models, by name.
 type Models = Arc<HashMap<String, Resolved>>;
 
+/// What a transcriber is built with: the registered models and the glossary,
+/// with the people's names, that biases them, and where the on-device model
+/// lives.
+#[derive(Clone, Default)]
+struct Building {
+    models: Models,
+    vocabulary: Arc<Vec<String>>,
+    local_model: PathBuf,
+}
+
 /// What a session that needs a model is told while the config names none.
 const NO_TRANSCRIPTION_MODEL: &str = "no transcription model is chosen";
 
-/// The model `listening` names, built in its language.
-async fn build(models: &Models, listening: &Listening) -> Result<Stt, Unbuilt> {
+/// What transcription is biased toward: the glossary, then everyone the user
+/// has named, once each.
+fn keyterms(config: &Config, assistant: &Assistant) -> Vec<String> {
+    vocabulary::merged(&config.stt.vocabulary, &assistant.person_names())
+}
+
+/// Terms a cleaned line may never lose: the glossary, the people's names and
+/// what replacements write.
+fn protected_terms(config: &Config, assistant: &Assistant) -> Vec<String> {
+    let names = keyterms(config, assistant);
+    let targets: Vec<String> = config
+        .stt
+        .replacements
+        .iter()
+        .map(|rule| rule.to.clone())
+        .collect();
+    vocabulary::merged(&names, &targets)
+}
+
+/// The model `listening` names, built in its language, biased toward `vocabulary`.
+async fn build(
+    models: &Models,
+    listening: &Listening,
+    vocabulary: &[String],
+    local_model: &Path,
+) -> Result<Stt, Unbuilt> {
     let name = &listening.model;
     if name.is_empty() {
         return Err(NO_TRANSCRIPTION_MODEL.into());
     }
     let stt = match models.get(name) {
-        Some(model) => Stt::build(model, &listening.language, false).await,
+        Some(model) => Stt::build(model, &listening.language, false, vocabulary, local_model).await,
         None => Err("not a registered transcription model".into()),
     };
     stt.map_err(|why| Unbuilt {
@@ -495,6 +567,10 @@ struct Channels {
     audio: Arc<dyn AudioDevices>,
     models: Models,
     built: Built,
+    /// The glossary and people names every transcriber is built with.
+    vocabulary: Arc<Vec<String>>,
+    /// Where the on-device transcription bundle lives.
+    local_model: PathBuf,
     assistant: Assistant,
     emit: Emit,
     vad: SileroModel,
@@ -510,16 +586,21 @@ struct Channels {
 fn transcriber(
     who: String,
     reader: CapturedStream<'static>,
-    (models, cell): (Models, Ready),
+    (building, cell): (Building, Ready),
     from: Listening,
     assistant: Assistant,
     (emit, outages): (Emit, Outages),
     heard: Option<Arc<Mutex<InputVoices>>>,
 ) -> BoxFuture<'static, ()> {
     Box::pin(async move {
+        let Building {
+            models,
+            vocabulary,
+            local_model,
+        } = building;
         let _stopped = outages.until_stopped(&who);
         let built = cell.get_or_init(|| async {
-            let built = build(&models, &from).await;
+            let built = build(&models, &from, &vocabulary, &local_model).await;
             if let Err(why) = &built {
                 emit(why.stt_unavailable(&from.model));
             }
@@ -640,6 +721,8 @@ impl Channels {
                 audio,
                 models,
                 built,
+                vocabulary,
+                local_model,
                 assistant,
                 emit,
                 vad,
@@ -759,7 +842,14 @@ impl Channels {
                 transcribers.follow(&wanted, &mut |input, listen| {
                     let (who, voices) = heard[input].clone();
                     let reader = hub.read(input).expect("the hub has every input");
-                    let model = (Arc::clone(models), built.cell(listen));
+                    let model = (
+                        Building {
+                            models: Arc::clone(models),
+                            vocabulary: Arc::clone(vocabulary),
+                            local_model: local_model.clone(),
+                        },
+                        built.cell(listen),
+                    );
                     let assistant = assistant.clone();
                     transcriber(
                         who,
@@ -954,18 +1044,27 @@ struct Rig {
     vad: SileroModel,
     diarizer: Diarizer,
     outages: Outages,
+    /// Where the on-device cleanup bundle lives.
+    cleanup_model: PathBuf,
+    /// Where the on-device transcription bundle lives.
+    local_model: PathBuf,
 }
 
 /// Capture, transcribe and serve actions with one configuration until dropped.
 async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
     let automatic = automatic::roles(&current);
     let config = automatic::filled(&current);
+    // What transcription is biased toward: the glossary, then everyone the
+    // user has named. A saved config restarts the pipeline, so it is read once.
+    let vocabulary: Arc<Vec<String>> = Arc::new(keyterms(&config, &assistant));
     let Rig {
         replay,
         audio,
         vad,
         diarizer,
         outages,
+        cleanup_model,
+        local_model,
     } = rig;
     let devices = if replay.is_some() {
         Vec::new()
@@ -1012,7 +1111,8 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
             language: config.stt.language.clone(),
         };
         let cell = built.cell(&listening);
-        let ready = cell.get_or_init(|| build(&transcription_models, &listening));
+        let ready = cell
+            .get_or_init(|| build(&transcription_models, &listening, &vocabulary, &local_model));
         if let Err(why) = ready.await {
             problems.push(why.stt_unavailable(name));
         }
@@ -1037,7 +1137,8 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
                 .filter_map(|kind| config.translator(kind))
                 .map(|model| &model.name),
         )
-        .chain(config.translator("").map(|model| &model.name));
+        .chain(config.translator("").map(|model| &model.name))
+        .chain((config.stt.cleanup.mode == CleanupMode::Llm).then_some(&config.stt.cleanup.model));
     let mut models: HashMap<String, Model> = HashMap::new();
     for name in used {
         let Some(registered) = config
@@ -1112,6 +1213,11 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
     // user chose no model for, which took the first usable one.
     let mut default_route = route(None);
     default_route["review"] = json!(config.reviewer.as_ref().map_or("", |r| &r.model));
+    default_route["cleanup"] = json!(match config.stt.cleanup.mode {
+        CleanupMode::Off => "",
+        CleanupMode::Llm => config.stt.cleanup.model.as_str(),
+        CleanupMode::Local => "local",
+    });
     default_route["automatic"] = json!(automatic);
     let reviewer = reviewer.and_then(|on| {
         Some(Reviewer {
@@ -1166,6 +1272,38 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
             })
             .collect(),
     };
+    // What cleans each kept line, when the user turned it on: the on-device
+    // tagger, or the chat model it names, if either can be had.
+    let protected = || -> Arc<[String]> { protected_terms(&config, &assistant).into() };
+    let cleanup = match config.stt.cleanup.mode {
+        CleanupMode::Off => None,
+        CleanupMode::Local => {
+            let timeout = Duration::from_millis(config.stt.cleanup.timeout_ms);
+            match TractTranscriptCleaner::load(&cleanup_model, timeout) {
+                Ok(cleaner) => Some(Cleanup {
+                    cleaner: Arc::new(cleaner),
+                    timeout,
+                    protected: protected(),
+                }),
+                Err(failure) => {
+                    problems.push(unavailable("cleanup.unavailable", "cleanup", &failure.0));
+                    None
+                }
+            }
+        }
+        CleanupMode::Llm => models.get(&config.stt.cleanup.model).map(|model| {
+            let timeout = Duration::from_millis(config.stt.cleanup.timeout_ms);
+            Cleanup {
+                cleaner: Arc::new(LlmTranscriptCleaner::new(
+                    Arc::clone(&model.llm),
+                    model.id.clone(),
+                    timeout,
+                )),
+                timeout,
+                protected: protected(),
+            }
+        }),
+    };
     let setup = Arc::new(Setup {
         model,
         models,
@@ -1192,6 +1330,8 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         languages: config.stt.languages.clone(),
         kinds: config.kinds.clone(),
         drop_echoes: config.audio.drop_echoes,
+        replacements: config.stt.replacement_rules(),
+        cleanup,
         ui_language: config.ui_language.clone(),
         appearance: serde_json::to_value(&config.appearance).expect("appearance serializes"),
         transcription: kind_transcribers.clone(),
@@ -1219,6 +1359,8 @@ async fn pipeline(current: Config, assistant: Assistant, emit: Emit, rig: Rig) {
         audio,
         models: transcription_models,
         built,
+        vocabulary,
+        local_model,
         assistant: assistant.clone(),
         emit: Arc::clone(&emit),
         vad,
@@ -1631,6 +1773,10 @@ struct Session {
     updates: Updates,
     /// The daily check for a newer eco, while the config asks for it.
     daily: Option<JoinHandle<()>>,
+    /// The platform's call detection, asked while the config asks for it.
+    detector: Arc<dyn CallDetector>,
+    /// The call detection running, while the config asks for it.
+    calls: Option<JoinHandle<()>>,
     /// Hears every event emitted; told which windows are active.
     notifications: Arc<Notifications>,
 }
@@ -1676,6 +1822,7 @@ impl Session {
         stop(self.pipeline.take()).await;
         stop(self.importing.take()).await;
         stop(self.daily.take()).await;
+        stop(self.calls.take()).await;
         self.background.shutdown().await;
         self.windows.close().await;
     }
@@ -1739,6 +1886,34 @@ impl Session {
         match (check, &self.daily) {
             (true, None) => self.daily = Some(tokio::spawn(self.updates.clone().daily())),
             (false, Some(_)) => stop(self.daily.take()).await,
+            _ => {}
+        }
+    }
+
+    /// Look for calls while the config asks for it, and only then: off, no task
+    /// runs and the detector is never asked.
+    async fn check_calls(&mut self) {
+        match (self.current.detect_calls, &self.calls) {
+            (true, None) => {
+                let detector = Arc::clone(&self.detector);
+                let notifications = Arc::clone(&self.notifications);
+                let emit = Arc::clone(&self.emit);
+                let recording = self.assistant.listening();
+                let prompt = Arc::new(move |found: call_detect::CallPrompt| {
+                    notifications.call_detected(&found.app, found.title.as_deref());
+                });
+                let report = Arc::new(move |failure: CallDetectError| {
+                    (emit)(error(
+                        "call_detection.unsupported",
+                        failure.to_string(),
+                        json!({}),
+                    ));
+                });
+                self.calls = Some(tokio::spawn(call_detect::watch(
+                    detector, recording, prompt, report,
+                )));
+            }
+            (false, Some(_)) => stop(self.calls.take()).await,
             _ => {}
         }
     }
@@ -1810,6 +1985,7 @@ impl Session {
                 self.windows.tray_again();
                 self.restart().await;
                 self.check_daily().await;
+                self.check_calls().await;
                 (self.emit)(json!({"type": "config_saved"}));
             }
             Err(failure) => (self.emit)(error(
@@ -1993,6 +2169,34 @@ impl Session {
         }
     }
 
+    /// What a `session.export` asks for: `{"id","format"}` with the format
+    /// `vtt` when it names none, or a bare session id, WebVTT. `None` when an
+    /// unknown format was asked for, already reported.
+    fn export_request(&self, payload: &str) -> Option<(String, String)> {
+        let payload = payload.trim();
+        if !payload.starts_with('{') {
+            return Some((payload.to_string(), "vtt".to_string()));
+        }
+        let [id] = self.fields(payload, ["id"])?;
+        let request: Value = serde_json::from_str(payload).ok()?;
+        let format = match request.get("format") {
+            None | Some(Value::Null) => "vtt".to_string(),
+            Some(Value::String(format)) => format.trim().to_lowercase(),
+            Some(other) => other.to_string(),
+        };
+        match format.as_str() {
+            "vtt" | "md" => Some((id, format)),
+            _ => {
+                (self.emit)(error(
+                    "export.unknown_format",
+                    format!("export: unknown format {format:?}, only vtt or md"),
+                    json!({"format": format}),
+                ));
+                None
+            }
+        }
+    }
+
     /// Import a file into a new session: `{"path"}`, and optionally `"title"` (the
     /// file's name), `"kind"` (the first), `"language"` (the current one),
     /// `"participant"` (the user) and `"started_at"`, seconds since the epoch (when
@@ -2076,17 +2280,20 @@ impl Session {
             model: stt_config.name.clone(),
             per_minute: stt_config.price_per_minute,
             started_at: request.get("started_at").and_then(Value::as_f64),
+            replacements: config.stt.replacement_rules(),
         };
-        let (vad, log, people, emit, outages) = (
+        let (vad, log, people, emit, outages, local_model) = (
             self.rig.vad.clone(),
             Arc::clone(&self.log),
             Arc::clone(&self.people),
             Arc::clone(&self.emit),
             self.rig.outages.clone(),
+            self.rig.local_model.clone(),
         );
         let assistant = self.assistant.clone();
+        let terms = keyterms(config, &assistant);
         self.importing = Some(tokio::spawn(async move {
-            match Stt::build(&stt_config, &request.language, true).await {
+            match Stt::build(&stt_config, &request.language, true, &terms, &local_model).await {
                 Ok(stt) => {
                     let stt = stt.transcriber();
                     import::run(request, stt, &outages, vad, log, people, emit).await;
@@ -2208,19 +2415,26 @@ impl Session {
             }
             ("session.end", id) => self.assistant.end(id.map(str::trim)),
             ("session.import", Some(payload)) => self.import(payload),
-            ("session.export", Some(id)) => {
-                let id = id.trim();
-                emit(match self.assistant.transcript(id) {
-                    Some(lines) => {
-                        let text = webvtt::write(&webvtt::cues(&lines));
-                        json!({"type": "session_export", "id": id, "format": "vtt", "text": text})
-                    }
-                    None => error(
-                        "session.not_found",
-                        format!("no session {id:?}"),
-                        json!({"id": id}),
-                    ),
-                });
+            ("session.export", Some(payload)) => {
+                if let Some((id, format)) = self.export_request(payload) {
+                    let text = match format.as_str() {
+                        "md" => self.assistant.markdown(&id),
+                        _ => self
+                            .assistant
+                            .transcript(&id)
+                            .map(|lines| webvtt::write(&webvtt::cues(&lines))),
+                    };
+                    emit(match text {
+                        Some(text) => {
+                            json!({"type": "session_export", "id": id, "format": format, "text": text})
+                        }
+                        None => error(
+                            "session.not_found",
+                            format!("no session {id:?}"),
+                            json!({"id": id}),
+                        ),
+                    });
+                }
             }
             ("import.cancel", None) => {
                 stop(self.importing.take()).await;
@@ -2443,8 +2657,10 @@ impl Session {
             ("model.test", Some(payload)) => {
                 let payload = payload.to_string();
                 let composed = automatic::filled(&self.current);
-                self.background
-                    .spawn(async move { emit(model_test::run(&payload, &composed).await) });
+                let local_model = self.rig.local_model.clone();
+                self.background.spawn(async move {
+                    emit(model_test::run(&payload, &composed, &local_model).await)
+                });
             }
             ("secrets", None) => {
                 let composed = automatic::filled(&self.current);
@@ -2614,6 +2830,9 @@ async fn models(payload: &str, config: &Config) -> Value {
             return Err("missing target".into());
         }
         let base_url = provider.base_url.as_str();
+        if stt_local::is_local(base_url) {
+            return Ok(stt_local::MODELS.map(String::from).to_vec());
+        }
         if base_url.contains("elevenlabs.io") {
             return Ok(stt_elevenlabs::MODELS.map(String::from).to_vec());
         }
@@ -2787,6 +3006,8 @@ pub async fn run(
             vad,
             diarizer,
             outages,
+            cleanup_model: crate::adapters::cleanup_tract::model_dir(),
+            local_model: stt_local::model_dir(),
         },
         assistant,
         emit,
@@ -2799,10 +3020,13 @@ pub async fn run(
         overlay_open,
         updates,
         daily: None,
+        detector: call_detector(),
+        calls: None,
         notifications,
     };
     session.restart().await;
     session.check_daily().await;
+    session.check_calls().await;
     session.serve(received, stop_signal()?).await;
     Ok(())
 }
@@ -2911,7 +3135,10 @@ mod tests {
     use crate::adapters::window_host::HostWindows;
     use crate::domain::notifications::testing::Shown;
     use crate::domain::segmenter::Segment;
-    use crate::ports::{EchoCancelling, FRAME_SAMPLES, Frame, Heard, TranscriptionError};
+    use crate::ports::{
+        DetectedCall, EchoCancelling, FRAME_SAMPLES, Frame, Heard, TranscriptionError,
+    };
+    use std::sync::atomic::AtomicUsize;
 
     fn raw() -> Value {
         json!({
@@ -3739,7 +3966,7 @@ esac"#;
         let running = tokio::spawn(transcriber(
             "Eles".into(),
             reader,
-            (Arc::default(), cell),
+            (Building::default(), cell),
             listening,
             assistant.clone(),
             (Arc::clone(emit), outages.clone()),
@@ -4004,7 +4231,50 @@ esac"#;
         fakes: update::testing::Fakes,
         /// The notifications shown.
         shown: Arc<Shown>,
+        /// The calls the detector answers, and how often it was asked.
+        detector: Arc<FakeCalls>,
         dir: tempfile::TempDir,
+    }
+
+    /// Call detection a test answers for, counting how often it is asked.
+    #[derive(Default)]
+    struct FakeCalls {
+        calls: Mutex<Vec<DetectedCall>>,
+        unsupported: AtomicBool,
+        asked: AtomicUsize,
+    }
+
+    impl FakeCalls {
+        fn going_on(&self, calls: &[(&str, Option<&str>)]) {
+            *self.calls.lock().unwrap() = calls
+                .iter()
+                .map(|(app, title)| DetectedCall {
+                    app: (*app).into(),
+                    title: title.map(String::from),
+                })
+                .collect();
+        }
+        fn unsupported(&self) {
+            self.unsupported.store(true, Ordering::SeqCst);
+        }
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CallDetector for FakeCalls {
+        fn active(&self) -> BoxFuture<'static, Result<Vec<DetectedCall>, CallDetectError>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let calls = self.calls.lock().unwrap().clone();
+            let unsupported = self.unsupported.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if unsupported {
+                    Err(CallDetectError::Unsupported)
+                } else {
+                    Ok(calls)
+                }
+            })
+        }
     }
 
     /// Diarizes nothing: no speaker model is set up.
@@ -4051,6 +4321,7 @@ esac"#;
             current.notifications,
             interface_texts(&current),
         ));
+        let detector = Arc::new(FakeCalls::default());
         let session = Session {
             config_path: dir.path().join("config.toml"),
             current,
@@ -4062,6 +4333,8 @@ esac"#;
                 vad: vad(),
                 diarizer,
                 outages: Outages::default(),
+                cleanup_model: dir.path().join("cleanup-v3"),
+                local_model: dir.path().join("whisper-base"),
             },
             assistant,
             emit,
@@ -4077,6 +4350,8 @@ esac"#;
             overlay_open: Arc::default(),
             updates,
             daily: None,
+            detector: Arc::clone(&detector) as Arc<dyn CallDetector>,
+            calls: None,
             notifications,
         };
         Daemon {
@@ -4086,6 +4361,7 @@ esac"#;
             exits,
             fakes,
             shown,
+            detector,
             dir,
         }
     }
@@ -4453,11 +4729,47 @@ esac"#;
             (
                 format!("session.export {id}"),
                 vec!["session_export"],
-                "/0/text",
-                json!("WEBVTT\n"),
+                "/0/format",
+                json!("vtt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": "vtt"}}"#),
+                vec!["session_export"],
+                "/0/format",
+                json!("vtt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}"}}"#),
+                vec!["session_export"],
+                "/0/format",
+                json!("vtt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": "md"}}"#),
+                vec!["session_export"],
+                "/0/format",
+                json!("md"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": "srt"}}"#),
+                vec!["export.unknown_format"],
+                "/0/params/format",
+                json!("srt"),
+            ),
+            (
+                format!(r#"session.export {{"id": "{id}", "format": 5}}"#),
+                vec!["export.unknown_format"],
+                "/0/params/format",
+                json!("5"),
             ),
             (
                 "session.export nope".into(),
+                vec!["session.not_found"],
+                "/0/params/id",
+                json!("nope"),
+            ),
+            (
+                r#"session.export {"id": "nope", "format": "md"}"#.into(),
                 vec!["session.not_found"],
                 "/0/params/id",
                 json!("nope"),
@@ -4781,6 +5093,64 @@ esac"#;
         assert!(d.shown.taken().is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn calls_are_looked_for_only_while_detection_is_on_and_never_start_a_session() {
+        let mut pinned = raw();
+        pinned["ui"] = json!({"language": "en-US"});
+        let mut d = daemon(pinned);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(d.detector.asked(), 0, "off: nothing polls");
+        assert!(d.shown.taken().is_empty());
+
+        d.detector.going_on(&[("Zoom", Some("Standup"))]);
+        d.session.current.detect_calls = true;
+        d.session.check_calls().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            d.shown.taken(),
+            [(
+                "Call detected".to_string(),
+                "Zoom · Standup · start a session?".to_string(),
+                crate::ports::Urgency::Normal
+            )]
+        );
+        assert!(
+            d.session.assistant.live().is_empty(),
+            "a prompt starts nothing"
+        );
+        assert!(
+            d.events.lock().unwrap().is_empty(),
+            "no event, a notification"
+        );
+
+        // The same call going on prompts nothing again.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(d.shown.taken().is_empty());
+
+        // Off again, the detector is not asked any more.
+        let asked = d.detector.asked();
+        d.session.current.detect_calls = false;
+        d.session.check_calls().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(d.detector.asked(), asked, "off again: nothing polls");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsupported_call_detection_says_so_once_when_enabled() {
+        let mut d = daemon(raw());
+        d.detector.unsupported();
+        d.session.current.detect_calls = true;
+        d.session.check_calls().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            said(&d.events.lock().unwrap().clone()),
+            ["call_detection.unsupported"]
+        );
+        let asked = d.detector.asked();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(d.detector.asked(), asked, "reported once, not asked again");
+    }
+
     #[test]
     fn every_event_emitted_is_heard_by_the_notifications() {
         let shown = Arc::new(Shown::default());
@@ -5006,8 +5376,30 @@ esac"#;
         d.until(|event| event["type"] == "import_done").await;
         let id = session["id"].as_str().unwrap();
         let events = d.line(&format!("session.export {id}")).await;
-        let text = events[0]["text"].as_str().unwrap();
-        assert!(text.contains("Bom dia a todos"), "{text}");
+        assert_eq!(
+            (&events[0]["format"], &events[0]["id"]),
+            (&json!("vtt"), &json!(id))
+        );
+        let vtt = events[0]["text"].as_str().unwrap();
+        assert!(vtt.starts_with("WEBVTT\n"), "{vtt}");
+        assert!(vtt.contains("Bom dia a todos"), "{vtt}");
+        // The JSON form asks for the same document, or the session as Markdown.
+        let events = d
+            .line(&format!(
+                r#"session.export {{"id": "{id}", "format": "vtt"}}"#
+            ))
+            .await;
+        assert_eq!(events[0]["text"], json!(vtt));
+        let events = d
+            .line(&format!(
+                r#"session.export {{"id": "{id}", "format": "md"}}"#
+            ))
+            .await;
+        let markdown = events[0]["text"].as_str().unwrap();
+        assert!(markdown.starts_with("# retro\n"), "{markdown}");
+        assert!(markdown.contains("- **Kind:** meeting\n"), "{markdown}");
+        assert!(markdown.contains("## Transcript\n"), "{markdown}");
+        assert!(markdown.contains("Ana: Bom dia a todos"), "{markdown}");
     }
 
     #[tokio::test]
@@ -5588,6 +5980,31 @@ esac"#;
     }
 
     #[tokio::test]
+    async fn a_local_model_is_built_offline_and_lists_its_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::from_value(json!({
+            "providers": [{"name": "on-device", "base_url": "local"}],
+            "models": [{"name": "small", "type": "transcription", "provider": "on-device", "model": "whisper-base"}],
+        }))
+        .unwrap();
+        let model = config.resolved().remove(0);
+        // No bundle: a clean error that says how to get it, no network.
+        let missing = Stt::build(&model, "pt", false, &[], dir.path())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            missing.detail.contains("run `eco setup`"),
+            "{}",
+            missing.detail
+        );
+        // The provider lists the models eco has here, without asking anything.
+        let request = json!({"target": "stt", "provider": "on-device"});
+        let answer = models(&request.to_string(), &config).await;
+        assert_eq!(answer["models"], json!(stt_local::MODELS));
+    }
+
+    #[tokio::test]
     async fn every_kind_of_transcription_model_is_built_for_live_audio_or_a_file() {
         let model = resolved_at;
         let built = |stt: Result<Stt, Unbuilt>| match stt {
@@ -5622,12 +6039,92 @@ esac"#;
         ];
         for (stt, file, expected) in cases {
             assert_eq!(
-                built(Stt::build(&stt, "pt", file).await),
+                built(Stt::build(&stt, "pt", file, &[], Path::new("no-local-model")).await),
                 expected,
                 "{}",
                 stt.base_url
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_glossary_and_people_names_reach_the_built_transcriber() {
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        // Everyone the user named: Ana.
+        let dir = tempfile::tempdir().unwrap();
+        let (emit, _) = recorder();
+        let assistant = assistant(&emit, dir.path());
+        PeopleFiles::new(dir.path().join("people"))
+            .save(&crate::domain::people::Person::new("Ana"))
+            .unwrap();
+
+        // A Deepgram on this machine that keeps the URL it was opened with.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut asked = String::new();
+            // tungstenite fixes the callback's error type.
+            #[allow(clippy::result_large_err)]
+            let seen = |request: &Request, response: Response| {
+                asked = request.uri().to_string();
+                Ok(response)
+            };
+            let mut socket = tokio_tungstenite::accept_hdr_async(socket, seen)
+                .await
+                .unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(&message, Message::Text(text) if text.contains("CloseStream")) {
+                    break;
+                }
+            }
+            let _ = socket.close(None).await;
+            asked
+        });
+        let config = Config::from_value(json!({
+            "stt": {"model": "w", "vocabulary": ["Kubernetes", "ana"]},
+            "providers": [{"name": "dg", "base_url": format!("ws://{address}/deepgram.com/listen")}],
+            "models": [{"name": "w", "type": "transcription", "provider": "dg", "model": "nova-3"}],
+        }))
+        .unwrap();
+        // The glossary first, then the people, a name in both kept once.
+        let terms = keyterms(&config, &assistant);
+        assert_eq!(terms, ["Kubernetes", "ana"]);
+        let model = config.resolve(config.model("w").unwrap()).unwrap();
+        let stt = Stt::build(&model, "pt", false, &terms, Path::new("no-local-model"))
+            .await
+            .unwrap();
+        let Stt::Stream(stt) = stt else {
+            panic!("Deepgram streams live audio")
+        };
+        let frames = futures::stream::iter(Vec::<Frame>::new()).boxed();
+        let _: Vec<_> = stt.transcribe(frames).collect().await;
+        let asked = server.await.unwrap();
+        assert!(asked.contains("keyterm=Kubernetes"), "{asked}");
+        assert!(asked.contains("keyterm=ana"), "{asked}");
+    }
+
+    #[test]
+    fn protected_terms_join_the_glossary_people_and_replacement_targets() {
+        let config = Config::from_value(json!({
+            "stt": {
+                "vocabulary": ["Kubernetes"],
+                "replacements": [
+                    {"from": "Kubernets", "to": "Kubernetes"},
+                    {"from": "sao", "to": "São Paulo"},
+                ],
+            },
+        }))
+        .unwrap();
+        let (emit, _) = recorder();
+        let dir = tempfile::tempdir().unwrap();
+        let assistant = assistant(&emit, dir.path());
+        assert_eq!(
+            protected_terms(&config, &assistant),
+            ["Kubernetes", "São Paulo"]
+        );
     }
 
     #[tokio::test]
@@ -5671,6 +6168,23 @@ esac"#;
                 .starts_with("context notes: ")
         );
         // A session still starts and is listed with what it would be transcribed by.
+        let id = d.start("Retro").await;
+        let events = d.line(&format!("session.show {id}")).await;
+        assert_eq!(said(&events), ["session_detail"]);
+    }
+
+    #[tokio::test]
+    async fn a_local_cleanup_without_its_model_is_told_and_the_rest_works() {
+        let mut raw = raw();
+        raw["stt"]["cleanup"] = json!({"mode": "local"});
+        let mut d = daemon(raw);
+        d.configured().await;
+        let problems = said(&d.events.lock().unwrap().clone());
+        assert!(
+            problems.iter().any(|code| code == "cleanup.unavailable"),
+            "{problems:?}"
+        );
+        // Capture, transcription and sessions go on without it.
         let id = d.start("Retro").await;
         let events = d.line(&format!("session.show {id}")).await;
         assert_eq!(said(&events), ["session_detail"]);
@@ -5745,7 +6259,14 @@ esac"#;
         let config = automatic::filled(&d.session.current);
         let resolve = |name| config.resolve(config.model(name).unwrap()).unwrap();
         assert!(matches!(
-            Stt::build(&resolve("nova-3"), "pt", false).await,
+            Stt::build(
+                &resolve("nova-3"),
+                "pt",
+                false,
+                &[],
+                Path::new("no-local-model")
+            )
+            .await,
             Ok(Stt::Stream(_))
         ));
         assert!(chat_model(&resolve("gpt-6-luna")).await.is_ok());
@@ -5783,6 +6304,31 @@ esac"#;
         assert_eq!(written.stt.model, "");
         let text = std::fs::read_to_string(&d.session.config_path).unwrap();
         assert!(!text.contains("reviewer"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_left_unnamed_takes_the_chat_default_and_is_routed() {
+        let mut value = raw();
+        value["stt"]["cleanup"] = json!({"mode": "llm"});
+        let mut d = daemon(value);
+        let snapshot = d.configured().await;
+        assert_eq!(snapshot["default_models"]["cleanup"], "m");
+        assert!(
+            snapshot["default_models"]["automatic"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cleanup"))
+        );
+        // Off, it names no model and writes nothing.
+        let mut d = daemon(raw());
+        let snapshot = d.configured().await;
+        assert_eq!(snapshot["default_models"]["cleanup"], "");
+        assert!(
+            !snapshot["default_models"]["automatic"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("cleanup"))
+        );
     }
 
     #[tokio::test]
@@ -6234,6 +6780,47 @@ esac"#;
     }
 
     #[tokio::test]
+    async fn what_is_heard_is_replaced_before_it_is_kept_and_shown() {
+        let mut raw = raw();
+        raw["stt"]["replacements"] = json!([
+            {"from": "olá", "to": "olá!"},
+            {"from": "bom", "to": "bom dia"}
+        ]);
+        let mut d = daemon(raw);
+        d.configured().await;
+        let id = d.start("Retro").await;
+        let (assistant, emit) = (d.session.assistant.clone(), Arc::clone(&d.session.emit));
+        let outages = Outages::default();
+        let (capture, _segments) = transcribing(
+            Stt::Segments(Box::new(Says("olá"))),
+            &assistant,
+            &emit,
+            &outages,
+        );
+        capture.send(segment());
+        let line = d.until(|event| event["type"] == "transcript").await;
+        assert_eq!(
+            (&line["session"], &line["text"]),
+            (&json!(id), &json!("olá!"))
+        );
+        // A streaming transcription's finished phrase is replaced the same
+        // way, and a rule never runs again inside what it wrote.
+        let (capture, _streamed) =
+            transcribing(Stt::Stream(Box::new(Streams)), &assistant, &emit, &outages);
+        capture.send(Captured::Frame(0, vec![0; FRAME_SAMPLES]));
+        d.until(|event| event["type"] == "transcript" && event["text"] == "bom dia dia")
+            .await;
+        // The log keeps the replaced lines, not what was heard.
+        let records = d.session.log.read(&id).unwrap();
+        let kept: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["type"] == "speech")
+            .map(|record| &record["text"])
+            .collect();
+        assert_eq!(kept, [&json!("olá!"), &json!("bom dia dia")]);
+    }
+
+    #[tokio::test]
     async fn the_lines_a_live_input_became_get_their_voices_while_it_records() {
         let mut d = daemon(raw());
         d.configured().await;
@@ -6264,7 +6851,7 @@ esac"#;
         let transcribed = tokio::spawn(transcriber(
             "Eles".into(),
             hub.read("mic").unwrap(),
-            (Arc::default(), cell),
+            (Building::default(), cell),
             listening,
             assistant,
             (emit, Outages::default()),
@@ -6343,7 +6930,7 @@ esac"#;
         let transcribed = tokio::spawn(transcriber(
             "Eles".into(),
             hub.read("mic").unwrap(),
-            (Arc::default(), cell),
+            (Building::default(), cell),
             listening,
             assistant,
             (emit, Outages::default()),
@@ -6375,7 +6962,7 @@ esac"#;
         transcriber(
             "Eles".into(),
             hub.read("mic").unwrap(),
-            (Arc::default(), Ready::default()),
+            (Building::default(), Ready::default()),
             listening,
             assistant,
             (emit, Outages::default()),
@@ -6474,7 +7061,10 @@ esac"#;
         }))
         .unwrap();
         let model = config.resolved().remove(0);
-        let missing = Stt::build(&model, "pt", false).await.err().unwrap();
+        let missing = Stt::build(&model, "pt", false, &[], Path::new("no-local-model"))
+            .await
+            .err()
+            .unwrap();
         assert_eq!(missing.credential.as_deref(), Some(name.as_str()));
         let target = format!("eco:{name}");
         let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
@@ -6483,7 +7073,7 @@ esac"#;
             .unwrap();
         entry.set_password("sk-build").unwrap();
         let key = api_key(model.key()).await;
-        let built = Stt::build(&model, "pt", false).await;
+        let built = Stt::build(&model, "pt", false, &[], Path::new("no-local-model")).await;
         entry.delete_credential().unwrap();
         assert_eq!(key, Ok(Some("sk-build".into())));
         assert!(matches!(built, Ok(Stt::Segments(_))));
@@ -6517,6 +7107,8 @@ esac"#;
             audio: Arc::new(FakeAudio::default()),
             models: Arc::default(),
             built: Built::default(),
+            vocabulary: Arc::default(),
+            local_model: PathBuf::new(),
             assistant: assistant(&emit, dir.path()),
             emit,
             vad: vad(),
@@ -6602,6 +7194,8 @@ esac"#;
             audio: Arc::new(FakeAudio::default()),
             models: Arc::default(),
             built,
+            vocabulary: Arc::default(),
+            local_model: PathBuf::new(),
             assistant: assistant(&emit, dir.path()),
             emit,
             vad: vad(),

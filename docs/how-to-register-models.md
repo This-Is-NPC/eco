@@ -236,9 +236,35 @@ The provider's base URL decides how: a `wss://` URL streams, an `http(s)://` one
 OpenAI-compatible `/v1/audio/transcriptions`. How fast each is, measured, is in
 [benchmarks](benchmarks.md).
 
+**On this device, offline.** A provider whose base URL is `local` transcribes on
+your machine, with no key and no network: add a provider with the base URL
+`local` and no secret, then a transcription model on it with the id
+`whisper-base`. `openai/whisper-base` is MIT code with Apache-2.0 weights (74M
+parameters) and hears Portuguese, English, Japanese and 96 other languages. It
+is optional: with no local model registered, `eco setup` downloads nothing for
+it and no weights are loaded. `eco setup` downloads the bundle (about 277 MiB,
+each file checked by SHA-256) to
+`~/.local/share/eco/models/whisper-base/` only once you register it; the first
+clip loads it in about 0.3 s, and 10 s of audio takes 2 to 3 s on a laptop CPU.
+Its measurements are in [benchmarks](benchmarks.md).
+
 A transcription model takes one more field, **FALLBACK PRICE PER MINUTE, USD
 (OPTIONAL)**. Leave it empty unless the provider reports no cost of its own; it
 only stands in where nothing else does. **SAVE**.
+
+**Words it should get right.** Under **Settings › Languages**, **VOCABULARY**
+opens the glossary: names, products and jargon the transcription is biased
+toward. The names of the people you have named are sent beside it, so naming a
+speaker once helps every later session hear them. Each provider takes only what
+it can hold (Nova-3 keyterms, Scribe keyterms, a Whisper prompt), so a long list
+never breaks a request.
+
+**What it keeps getting wrong.** **REPLACEMENTS**, beside it, rewrites the text
+once the transcription is final, before the line is kept or shown: each rule
+says what was misheard and how to spell it. A rule matches whole words, in any
+case, unless you turn either off. Rules run in the order listed, once, so one
+rule never matches inside another's result. Live sessions and imported files
+follow the same rules.
 
 ## 4. Say which model does what
 
@@ -286,6 +312,21 @@ with it in every kind.
 **No fallback.** If a model is down, what uses it says so; eco never quietly
 answers with another one.
 
+**Cleanup runs on this device or in a chat model.** In **Languages**, CLEANUP
+turns it on and picks how. **On this device** runs eco's on-device tagger
+offline, in English only; `eco setup` downloads its model when the config asks
+for it. **Chat model** sends each line to a chat model (the chat default when
+none is picked), which supports every language. Either way it tidies each kept
+line after it is shown: fillers and stutters go, punctuation is fixed, and
+nothing said is lost. It never translates or answers, and a line that loses a
+number, a negation, a name, code or one of your vocabulary terms is left
+exactly as transcription wrote it.
+
+The on-device model is `CleanupTaggerV3.1` (Apache-2.0), from Anomaly's Hex,
+built on the `jhu-clsp/ettin-encoder-32m` backbone (Apache-2.0). Its files live
+in `~/.local/share/eco/models/cleanup-v3/`, downloaded from the project's
+release only when local cleanup is configured, each checked by SHA-256.
+
 ## 5. Check it
 
 Ask any session a question from a terminal:
@@ -312,6 +353,15 @@ above:
 ```toml
 [stt]
 model = "deepgram"                     # the default transcription model
+
+[[stt.replacements]]                  # rewrites finalized lines, in order
+from = "Kubernets"                    # as transcription often hears it
+to = "Kubernetes"                     # what it is written as
+
+[stt.cleanup]                         # optional: tidies kept lines afterwards
+mode = "llm"                          # "off" (default), "local" (on device, English) or "llm"
+model = "gemini"                      # a chat model for "llm"; the chat default when absent
+timeout_ms = 1500                     # per line, 100 to 30000
 
 [llm]
 model = "gemini"                       # the default assistant
@@ -346,6 +396,16 @@ name = "deepgram"
 type = "transcription"
 provider = "deepgram"
 model = "nova-3"
+
+[[providers]]                          # the on-device transcriber: no secret
+name = "on-device"
+base_url = "local"
+
+[[models]]
+name = "whisper-local"
+type = "transcription"
+provider = "on-device"
+model = "whisper-base"                 # the only local model
 ```
 
 A config written by an older eco, whose models carry `base_url` and
@@ -414,6 +474,11 @@ once.
 
 **A wrong model id, or a base URL without `/v1`.** The answer fails with the
 provider's own error, and a hint when the base URL has no path.
+
+**The local model is not downloaded.** `eco setup` downloads the whisper-base
+bundle only when a local transcription model is registered: register it, then
+run `eco setup`. A session on it without the bundle fails with a message that
+says to run `eco setup`; it is never downloaded while a session runs.
 
 **The eco window asks to approve a model you did not add here.** Another
 program on the socket (an agent, a script) sent a config that adds a model or

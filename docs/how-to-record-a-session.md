@@ -21,6 +21,15 @@ inputs; nothing is transcribed or kept. Inside one, the lines are kept as text.
 - **At least one audio source.** [How to set up audio sources](how-to-set-up-audio-sources.md).
 - **A transcription model and a chat model.** [How to register models](how-to-register-models.md).
 
+**A call starting by itself.** With **DETECT CALLS** on in Settings › General
+(off by default), eco watches for a call in Zoom, Teams, Discord, Slack or a
+browser while no session records, and sends one system notification per call:
+`Call detected · Zoom · Sprint planning · start a session?`. It never starts
+the session for you: open NEW SESSION as below, or ignore it. The same call is
+not announced twice, and a call seen while a session records is not announced
+at all. On Windows and macOS call detection is not available yet, and eco says
+so when it is turned on.
+
 ---
 
 ## 1. Open a new session

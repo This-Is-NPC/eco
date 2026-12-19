@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Download the Silero VAD and WeSpeaker CAM++ models into the eco data
-directory, through `eco setup` built from this tree."""
+"""Download the Silero VAD, WeSpeaker CAM++ and pyannote segmentation models
+into the eco data directory, through `eco setup` built from this tree."""
 
 import subprocess
 import sys

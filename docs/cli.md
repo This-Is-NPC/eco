@@ -25,7 +25,8 @@ The commands reach eco in four ways.
   `$XDG_RUNTIME_DIR/eco.sock`, and prints one JSON object on one line:
   `{"ok": true, "data": …}`, or `{"ok": false, "code": …, "message": …}` with
   exit code 1. With no daemon the code is `daemon.offline`. `export` is the one
-  exception: it prints the WebVTT document itself, to pipe or redirect.
+  exception: it prints the document itself (WebVTT, or Markdown with
+  `--format md`), to pipe or redirect.
 
 Agents use the same commands through the `eco` skill (`skills/eco/SKILL.md`).
 Commands the user service and the daemon run for themselves are hidden from the
@@ -392,13 +393,26 @@ Keep a note in a session: a fact later answers use, not a question
 
 ## `eco export`
 
-- **Usage**: `eco export <ID>`
+- **Usage**: `eco export [--format <FORMAT>] <ID>`
 
-Print a session's transcript as WebVTT, e.g. `eco export <id> > session.vtt`
+Print a session's transcript as WebVTT, or the whole session as Markdown, e.g. `eco export <id> --format md > session.md`
 
 ### Arguments
 
 #### `<ID>`
+
+### Flags
+
+#### `--format <FORMAT>`
+
+The document's format: vtt (the default) or md
+
+**Choices:**
+
+- `vtt`
+- `md`
+
+**Default:** `vtt`
 
 ## `eco speaker`
 

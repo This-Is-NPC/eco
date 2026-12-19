@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::config::{Config, Key, ModelConfig, ModelType, Resolved, ReviewerConfig, env_key};
+use crate::config::{
+    CleanupMode, Config, Key, ModelConfig, ModelType, Resolved, ReviewerConfig, env_key,
+};
 
 /// A model whose key variable is not set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +28,8 @@ pub fn missing(model: &Resolved) -> Option<&str> {
 }
 
 /// The roles whose model the user chose none for, so `filled` fills them:
-/// "transcription", "chat", "translation" and "review".
+/// "transcription", "chat", "translation", "review" and, while chat-model
+/// cleanup is on, "cleanup".
 pub fn roles(config: &Config) -> Vec<&'static str> {
     let empty = |model: &str| model.is_empty();
     [
@@ -36,6 +39,10 @@ pub fn roles(config: &Config) -> Vec<&'static str> {
         (
             "review",
             config.reviewer.as_ref().is_none_or(|r| empty(&r.model)),
+        ),
+        (
+            "cleanup",
+            config.stt.cleanup.mode == CleanupMode::Llm && empty(&config.stt.cleanup.model),
         ),
     ]
     .into_iter()
@@ -89,6 +96,9 @@ pub fn filled(config: &Config) -> Config {
             .model,
         &chat,
     );
+    if config.stt.cleanup.mode == CleanupMode::Llm {
+        fill(&mut config.stt.cleanup.model, &chat);
+    }
     config
 }
 
@@ -173,6 +183,33 @@ mod tests {
             (reviewer.model.as_str(), reviewer.enabled),
             ("chat-a", true)
         );
+    }
+
+    #[test]
+    fn cleanup_left_unnamed_takes_the_chat_default_only_while_on() {
+        let mut value = lan_models();
+        value["stt"] = json!({"cleanup": {"mode": "llm"}});
+        let own = config(value.clone());
+        assert_eq!(
+            roles(&own),
+            ["transcription", "chat", "translation", "review", "cleanup"]
+        );
+        assert_eq!(filled(&own).stt.cleanup.model, "chat-a");
+        value["stt"]["cleanup"] = json!({"mode": "off"});
+        let off = config(value.clone());
+        assert_eq!(
+            roles(&off),
+            ["transcription", "chat", "translation", "review"]
+        );
+        assert!(filled(&off).stt.cleanup.model.is_empty());
+        // Local cleanup needs no chat model, so it fills no role.
+        value["stt"]["cleanup"] = json!({"mode": "local"});
+        let local = config(value);
+        assert_eq!(
+            roles(&local),
+            ["transcription", "chat", "translation", "review"]
+        );
+        assert!(filled(&local).stt.cleanup.model.is_empty());
     }
 
     #[test]

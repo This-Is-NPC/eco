@@ -543,6 +543,75 @@ move, the longest 2,215 s (EN2002d, 12.7%). The 9 h took 19 min on 12 threads
 in memory by the harness; the run of 2026-10-05, offline only, took 11 min.
 The collar 0.5 s row was not measured again.
 
+## Overlap-aware segmentation (2026-12-10)
+
+The diarizer child now also runs pyannote segmentation 3.0 (MIT, CNRS; the
+export sherpa-onnx published, `model.onnx`, sha256
+`220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079`) through
+tract: 10 s windows of a region every 5 s, its 7-class powerset decoded to how
+many of three local speakers each 16.875 ms frame holds, and the windows
+averaged where they meet (Hamming-weighted). Runs shorter than 100 ms are
+dropped, silence gaps under 100 ms filled and overlaps under 200 ms called one
+speaker. A 1.5 s window holding one speaker is embedded whole; one holding an
+overlap is embedded from the longest one-speaker stretch in it (or not at all
+when that is under 0.5 s), so the second voice does not pollute it. When the
+model's local slots anchor two different speakers in an overlap and the next
+speaker heard is one of them, the other is told as a second turn over the same
+stretch.
+
+Same setup as the [baseline](#baseline-and-diagnosis-2026-11-03):
+`mise run bench:diarization`, release build, CAM++, collar 0, threshold 0.7,
+merge 0.3, min share 2%, settle 120 windows, re-cluster at 0.5 every 400
+windows. Dev and held-out are the same eight meetings. Data: AMI Mix-Headset
+(CC BY 4.0).
+
+| | Baseline | Now | Bar | |
+|---|---|---|---|---|
+| Dev missed / false alarm / confusion | 19.5 / 3.7 / 3.4 | 19.0 / 3.8 / 3.4 | | |
+| Dev DER | 26.6 | 26.2 | down | met |
+| Dev confusion | 3.4 | 3.4 | not up | met |
+| Dev purity / cover | 83.3 / 83.6 | 82.6 / 82.9 | | |
+| Held-out missed / false alarm / confusion | 18.6 / 2.1 / 2.2 | 18.2 / 2.2 / 2.3 | | |
+| Held-out DER | 23.0 | 22.7 | down | met |
+| Held-out confusion | 2.2 | 2.3 | not up | **not met**, 0.1 up |
+| Held-out purity / cover | 84.8 / 84.8 | 84.2 / 84.2 | | |
+
+The held-out set was run after the settings were fixed on dev. DER falls 0.4
+points on dev and 0.3 on held-out, all of it missed speech minus 0.1 of false
+alarm: the added overlap turns cover speech eco used to miss. Confusion stays
+exactly at the dev baseline and rises 0.1 point on held-out. Purity and cover
+fall 0.6 to 0.7 point on both.
+
+Speed: the segmentation costs about half the throughput, 27 to 30 times real
+time on dev (49 to 58 before) and 23 to 30 on held-out (36 to 53 before).
+Per region, the added work is one 10 s window pass per 5 s of audio, on the
+child's thread, before the region is embedded and told; it adds no buffering,
+since a region arrives whole, and the daemon's 32-region backlog bound is
+unchanged. Peak RSS of the bench process, which holds the whole WAV and the
+models: 322 MB against 317 MB before.
+
+What the numbers say: the segmentation finds the overlapped speech, but
+turning it into a second speaker that the scoring credits is where most of the
+gain is lost. Backchannel overlaps (about half of the overlap time) have no
+clean window for the second speaker near them, so no second turn is told, and
+a wrong second speaker moves missed speech into confusion, not out of DER.
+The gap is not in the clustering constants: a grid over threshold 0.5 to 0.8,
+merge 0.2 to 0.4 and re-cluster 0.4 to 0.6 moves DER by under 0.4 point and
+confusion by under 0.2.
+
+The parity test (`segmentation_tract`) checks the model's powerset classes,
+the stitched means and the runs against ONNX Runtime on 12 s of TS3004a (AMI,
+CC BY 4.0) in `tests/fixtures/segmentation-clips.s16`.
+
+Coverage (`mise run coverage`): `src/adapters/segmentation_tract.rs` is at
+98.52% of lines. Line 56 is the input-fact error tract raises for a shape no
+input has (as in `speaker_tract`), line 65 is `installed` finding no model,
+which reads the user's real paths, and lines 419 and 453 are lines of the
+tests themselves.
+`src/domain/diarization.rs` is at 99.69%: line 897, the push of a second turn,
+is counted missed by the report although the test that reads that turn
+passes, like the report's other unnamed artefacts.
+
 ## Streaming transcription (2026-10-05)
 
 The first 2 minutes of AMI ES2004a (English, four people in a room) replayed
@@ -1053,3 +1122,98 @@ and the disabled models moved out of `src/presets.rs`.
 | `src/config.rs` | 99.87% (2 of 1596) | 99.88% (2 of 1645) | as before: the closing line of `write_atomically`; the summary counts one more line than the line view shows. |
 | `src/session.rs` | 97.21% (153 of 5480) | 97.25% (153 of 5557) | as in the section above. |
 | `src/session/model_test.rs` | 99.26% (2 of 272) | 99.26% (2 of 272) | as in the section above. |
+
+## On-device transcript cleanup (2026-12-10)
+
+`CleanupTaggerV3.1` (Anomaly Hex, Apache-2.0, the `jhu-clsp/ettin-encoder-32m`
+backbone) runs in the daemon through tract 0.23.8, from the
+`HexCleanupTagger-3-onnx.zip` release: 26,975,342 bytes, SHA-256
+`e8e468e3e36b45a0c62f6aab136a49ecb0de451e43690f02bffe5303140c42ce`;
+`cleanup_tagger_v3.int8.onnx` is 32,565,924 bytes, `tokenizer.json` 3,584,171
+and `runtime.json` 57,391.
+
+Measured on the Omarchy laptop by the ignored
+`the_real_bundle_cleans_english_and_keeps_other_languages` test in
+`src/adapters/cleanup_tract/tests.rs`, on the downloaded bundle, 20 runs per
+line after one warm run, in the debug test build (dependencies at
+`opt-level = 3`). Each window length compiles its tract plan once and keeps it:
+the first line after load takes 0.4 to 0.5 s, the compile of the 32-token plan
+included.
+
+| Atoms | p50 | p95 |
+|---|---|---|
+| 12 | 25.4 ms | 42.9 ms |
+| 38 | 85.9 ms | 196.9 ms |
+| 199 | 314.4 ms | 369.9 ms |
+
+A second run of the same test measured p50 23.7, 81.7 and 261.4 ms: p50 moves
+little between runs, p95 follows the machine's load. The test process peaked
+at 164 to 187 MB RSS (`VmHWM`), the bundle and every compiled plan included.
+The 12-atom line fits one 32-token window; the 199-atom line covers several
+windows.
+
+Renditions of the same test:
+
+| Raw | Cleaned |
+|---|---|
+| Um, I think, like, we should ship v2.1 without, uh, breaking src/main.rs. | I think, we should ship v2.1 without breaking src/main.rs. |
+| So, uh, we was going to, going to send the notes at two thirty, actually let's meet tomorrow. | So going to send the notes at two thirty, actually let's meet tomorrow. |
+| I mean, the the issue is, is that the API returns 42 items, not 24. | I mean, the the issue is that the API returns 42 items, not 24. |
+| It was like super flaky, and she was like we should wait. | It was like super flaky, and she was like we should wait. |
+| Can you, um, open the file at /usr/bin/eco with --verbose? | Can you open the file at /usr/bin/eco with --verbose? |
+
+`v2.1`, `42`, `24`, `/usr/bin/eco`, `--verbose` and `src/main.rs` survive; `pt`,
+`ja` and `es` lines come back byte-identical without the tagger running.
+
+Coverage, measured on Linux with `cargo llvm-cov --lib --summary-only` (the unit
+tests only; the real bundle is not in the repository): `src/domain/cleanup_crf.rs`
+is 100.00% of lines (960) and `src/adapters/cleanup_tract.rs` 86.69% (80 of 601
+without a test). The lines without a test are what only the real bundle
+reaches: the ONNX load and its error conversion (`TractTranscriptCleaner::load`'s
+success path, `TractRunner::plan`, the inference in `TractRunner::run` and its
+arm for a head of the wrong width); `install`, the wrapper with the pinned URL
+over the tested `install_from`; and defensive arms a pinned, well-formed bundle
+never takes (a tokenizer missing a byte, a malformed merge, a non-finite
+`keep_bias`, serde's `use_regex` default). The tokenizer, the windows and their
+stitching, the runtime validation, the download and the whole decoder are
+tested. In `src/session.rs`, the arm that builds a local cleaner from a present
+bundle is the same kind of line; the missing-model arm is tested and reports
+`cleanup.unavailable`.
+
+## On-device transcription (2026-12-10)
+
+`whisper-base` (`openai/whisper-base`, 74M parameters, MIT code with
+Apache-2.0 weights) runs in the daemon through candle 0.11.1, on the CPU,
+with no C or C++ build dependency. Its bundle is `model.safetensors`
+(290,403,936 bytes, SHA-256
+`07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b`),
+`config.json` (1,983 bytes) and `tokenizer.json` (2,480,466 bytes); `eco
+setup` downloads it only when a local transcription model is registered.
+
+Measured on the Omarchy laptop (AMD Ryzen AI 5 340, 12 threads, release
+build) by the spike that proved the architecture, before the adapter landed:
+
+| Measure | Value |
+|---|---|
+| Load | 242–335 ms |
+| Peak RSS | 575.8 MiB |
+| Steady RSS | 358.7 MiB |
+| EN 10 s (AMI ES2004a) | 2.26–3.0 s (RTF 0.23–0.30) |
+| EN 5 s | 1.44–2.52 s |
+| PT-BR 10 s | 2.49 s (RTF 0.249) |
+| JA 10 s | 2.90 s (RTF 0.289) |
+
+A 10 s clip takes 2.3 to 3 s in any of the three languages: about RTF 0.25,
+four times faster than real time on the CPU. The 0.3 s at the start is
+loading the weights, once per model and language.
+
+Coverage of `src/adapters/stt_local.rs` was not measured with `mise run
+coverage` here: the real weights are not in the repository. The lines only
+they reach are the successful load (`Whisper::load`), the encoder and
+decoder of `Inner::window` and `CandleEngine::logits`, the `install` wrapper
+with its pinned URLs, and the defensive arms a pinned, well-formed bundle
+never takes (a tokenizer without a language token or `<|startoftranscript|>`,
+a decoder that says no token at all). The mel spectrogram, the language and
+prompt mapping, the decoder's safeguards, the bundle download with each
+failure, and the config rules are tested with fakes; the real model runs in
+the ignored `the_real_bundle_hears_a_tone_without_looping` test.

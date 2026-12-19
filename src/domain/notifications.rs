@@ -64,6 +64,19 @@ impl Notifications {
         *self.texts.lock().expect("not poisoned") = texts;
     }
 
+    /// Tell the desktop a call was detected and a session could be started,
+    /// whichever window is active and whatever `[ui] notifications` says: the
+    /// prompt the user opted into with `[ui] detect_calls` (§12.2).
+    pub fn call_detected(&self, app: &str, title: Option<&str>) {
+        let call = match title {
+            Some(title) => format!("{app} · {title}"),
+            None => app.to_string(),
+        };
+        let body = self.t("notify.call.body", &json!({"call": call}));
+        let title = self.t("notify.call.title", &Value::Null);
+        self.notifier.notify(&title, &body, Urgency::Normal);
+    }
+
     /// The window `number` is active, or no longer.
     pub fn window_active(&self, number: u32, active: bool) {
         let mut state = self.state();
@@ -271,6 +284,8 @@ mod tests {
     fn pack() -> Texts {
         let texts: HashMap<&str, &str> = HashMap::from([
             ("notify.answer", "{action} · answer ready"),
+            ("notify.call.title", "Call detected"),
+            ("notify.call.body", "{call} · start a session?"),
             ("update.notice", "eco {version} available"),
             ("error.stt.down", "Transcription down · reconnecting"),
             ("error.capture.down", "Device not heard · opening it again"),
@@ -325,6 +340,29 @@ mod tests {
         notifications.window_active(2, false);
         notifications.heard(&failed());
         assert_eq!(shown.taken().len(), 1);
+    }
+
+    #[test]
+    fn a_detected_call_is_prompted_whatever_the_windows_show() {
+        let (notifications, shown) = notifications(false);
+        notifications.window_active(1, true);
+        notifications.call_detected("Zoom", Some("Standup"));
+        notifications.call_detected("Discord", None);
+        assert_eq!(
+            shown.taken(),
+            [
+                (
+                    "Call detected".into(),
+                    "Zoom · Standup · start a session?".into(),
+                    Urgency::Normal
+                ),
+                (
+                    "Call detected".into(),
+                    "Discord · start a session?".into(),
+                    Urgency::Normal
+                ),
+            ]
+        );
     }
 
     #[test]

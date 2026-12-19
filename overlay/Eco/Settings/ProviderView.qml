@@ -7,8 +7,9 @@ import Eco.Kit
 // ProviderView is one provider: a service models are served by. Read, its base
 // URL, the secret its requests carry and whether that resolves now, and the
 // models served by it as links. Edited: its name, which the models follow, its
-// base URL — an OpenAI-compatible endpoint, or for transcription a streaming
-// one by its wss:// URL — and its secret, picked from the Secrets tab or none.
+// base URL — an OpenAI-compatible endpoint, for transcription a streaming one
+// by its wss:// URL or `local` for the on-device transcriber — and its secret,
+// picked from the Secrets tab or none.
 ItemPage {
   id: page
 

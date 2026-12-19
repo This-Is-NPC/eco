@@ -6,13 +6,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
 use crate::adapters::desktop_hyprland::Hyprland;
 #[cfg(windows)]
 use crate::adapters::desktop_windows::{OldLoginScript, ToastName};
-use crate::adapters::http;
+use crate::adapters::{digest, http};
 use crate::config;
 use crate::paths;
 use crate::ports::DesktopIntegration;
@@ -25,7 +24,7 @@ struct Model {
     file: &'static str,
 }
 
-const MODELS: [Model; 2] = [
+const MODELS: [Model; 3] = [
     // The export with declared input shapes and no nested sample-rate branches:
     // tract cannot type the branches of the default `silero_vad.onnx`.
     Model {
@@ -41,24 +40,42 @@ const MODELS: [Model; 2] = [
         sha256: "b50810498b5bcf5773d086f6993d344476bd0c88b566a41e8d801aaf8461efad",
         file: paths::SPEAKER_MODEL_FILE,
     },
+    // pyannote segmentation 3.0 (MIT, CNRS) exported by sherpa-onnx, for
+    // overlap-aware speech segmentation.
+    Model {
+        name: "pyannote segmentation 3.0",
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx",
+        sha256: "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+        file: paths::SEGMENTATION_MODEL_FILE,
+    },
 ];
 
-fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 /// Download each model unless the package ships it or the one in place already
-/// has the pinned checksum.
-pub async fn run() -> Result<Vec<String>> {
+/// has the pinned checksum; with `cleanup`, the on-device cleanup bundle too,
+/// and with `local_stt`, the on-device Whisper bundle.
+pub async fn run(cleanup: bool, local_stt: bool) -> Result<Vec<String>> {
     let client = http::client(None)?;
     let mut done = Vec::new();
     for model in &MODELS {
         let shipped = paths::shipped_model(model.file);
         let target = paths::downloaded_model(model.file);
         done.push(ensure(&client, model, shipped.as_deref(), &target).await?);
+    }
+    if cleanup {
+        let dir = crate::adapters::cleanup_tract::model_dir();
+        done.push(
+            crate::adapters::cleanup_tract::install(&client, &dir)
+                .await
+                .map_err(|failure| anyhow::anyhow!(failure.0))?,
+        );
+    }
+    if local_stt {
+        let dir = crate::adapters::stt_local::model_dir();
+        done.push(
+            crate::adapters::stt_local::install(&client, &dir)
+                .await
+                .map_err(|failure| anyhow::anyhow!(failure.why))?,
+        );
     }
     Ok(done)
 }
@@ -90,7 +107,7 @@ async fn fetch(
     url: &str,
     target: &Path,
 ) -> Result<String> {
-    if fs::read(target).is_ok_and(|bytes| digest(&bytes) == sha256) {
+    if fs::read(target).is_ok_and(|bytes| digest::matches(&bytes, sha256)) {
         return Ok(format!("{} is up to date", target.display()));
     }
     let bytes = client
@@ -100,7 +117,7 @@ async fn fetch(
         .error_for_status()?
         .bytes()
         .await?;
-    let found = digest(&bytes);
+    let found = digest::hex(&bytes);
     if found != sha256 {
         bail!("{name} checksum mismatch: {found}");
     }
@@ -185,7 +202,7 @@ mod tests {
     #[test]
     fn digests_are_lowercase_hex() {
         assert_eq!(
-            digest(b""),
+            digest::hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }

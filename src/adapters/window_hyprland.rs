@@ -44,13 +44,17 @@ impl HyprlandWindows {
     }
 }
 
+/// Error raised by `focus_script` while the eco window has not mapped yet.
+const NO_WINDOW_YET: &str = "no eco window yet";
+
 impl WindowControl for HyprlandWindows {
     fn focus(&self, pid: u32) -> BoxFuture<'static, Result<(), WindowError>> {
         let hyprctl = self.hyprctl.clone();
         async move {
             let focus = focus_script(pid);
             let mut last = String::new();
-            // The window shows a moment after its process starts.
+            // The window shows a moment after its process starts; any other
+            // error must not retry and repeatedly warp the cursor.
             for _ in 0..50 {
                 let output = dispatch(&hyprctl, &focus).await?;
                 if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok"
@@ -58,6 +62,9 @@ impl WindowControl for HyprlandWindows {
                     return Ok(());
                 }
                 last = said(&output);
+                if !last.contains(NO_WINDOW_YET) {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(WindowError(format!(
@@ -163,10 +170,10 @@ fn focus_script(pid: u32) -> String {
   for _, w in ipairs(hl.get_windows()) do
     if w.pid == {pid} and w.title == "eco" then
       hl.dispatch(hl.dsp.focus({{ window = "address:" .. w.address }}))
-      return hl.dsp.window.bring_to_top({{ window = "address:" .. w.address }})
+      return hl.dsp.window.bring_to_top()
     end
   end
-  error("no eco window yet")
+  error("{NO_WINDOW_YET}")
 end)()"#
     )
 }
@@ -233,7 +240,7 @@ mod tests {
             script.contains(r#"w.pid == 42 and w.title == "eco""#),
             "{script}"
         );
-        assert!(script.contains("hl.dsp.window.bring_to_top"), "{script}");
+        assert!(script.contains("hl.dsp.window.bring_to_top()"), "{script}");
     }
 
     #[test]
@@ -319,6 +326,22 @@ echo ok"#,
             "Hyprland could not focus the eco window (exit status: 3: no eco window yet)"
         );
         assert_eq!(calls(dir.path()).len(), 50);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn focus_stops_at_once_on_other_hyprland_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = hyprctl(
+            dir.path(),
+            "echo 'bring_to_top: expected at most 0 arguments, got 1' >&2; exit 7",
+        );
+        let windows = HyprlandWindows::new(program, None);
+        let error = windows.focus(42).await.unwrap_err();
+        assert_eq!(
+            error.0,
+            "Hyprland could not focus the eco window (exit status: 7: bring_to_top: expected at most 0 arguments, got 1)"
+        );
+        assert_eq!(calls(dir.path()).len(), 1);
     }
 
     #[tokio::test]
